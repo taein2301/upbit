@@ -1,0 +1,26 @@
+app:
+  name: upbit-prod
+trading:
+  mode: live
+  buy_enabled: true
+  sell_enabled: true
+strategy:
+  stop_loss_pct: 1
+  take_profit_pct: 1
+broker:
+  adapter: upbit
+  environment: production
+  account_key: replace-with-registered-account
+  credentials_env: UPBIT_PROD_CREDENTIALS
+storage:
+  dsn_env: UPBIT_DATABASE_URL
+  schema: upbit_prod
+telegram:
+  enabled: false
+  mode: full
+  token_env: UPBIT_PROD_TELEGRAM_TOKEN
+  chat_id_env: UPBIT_PROD_TELEGRAM_CHAT_ID
+reports:
+  timezone: Asia/Seoul
+  daily: "08:40"
+  evening: "17:00"

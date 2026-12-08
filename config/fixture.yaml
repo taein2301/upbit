@@ -1,0 +1,11 @@
+trading:
+  mode: live
+  buy_enabled: true
+broker:
+  adapter: fixture
+  environment: test
+  account_key: fixture-account
+  credentials_env: UPBIT_FIXTURE_CREDENTIALS
+storage:
+  dsn_env: UPBIT_INTEGRATION_DATABASE_URL
+  schema: upbit_fixture

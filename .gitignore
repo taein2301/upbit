@@ -1,0 +1,17 @@
+/target
+/bin/
+/state/
+/releases/
+/.instance
+/.provisioning
+/.control/
+.env
+.env.*
+!.env.example
+.pgpass
+*.pem
+*.key
+/secrets/
+
+**/.control/
+**/state/

@@ -1,0 +1,34 @@
+{
+  "case": "accepted_buy_lost_response_partial_fill_then_cancel",
+  "account_key": "fixture-account",
+  "request": {
+    "client_order_id": "signal-001",
+    "symbol": "TEST",
+    "side": "BUY",
+    "kind": "LIMIT",
+    "quantity": "10",
+    "limit_price": "9000",
+    "currency": "KRW"
+  },
+  "steps": [
+    {"event": "submit", "broker_result": "response_lost_after_acceptance"},
+    {"event": "process_restart"},
+    {"event": "lookup_by_client_order_id", "client_order_id": "signal-001", "broker_order_id": "BR-42"},
+    {"event": "order_update", "broker_order_id": "BR-42", "status": "partially_filled", "fill_id": "F-1", "filled": "3", "remaining": "7", "average_price": "8000"},
+    {"event": "order_update", "broker_order_id": "BR-42", "status": "partially_filled", "fill_id": "F-1", "filled": "3", "remaining": "7", "average_price": "8000"},
+    {"event": "cancel", "broker_order_id": "BR-42", "broker_result": "received"},
+    {"event": "order_update", "broker_order_id": "BR-42", "status": "cancelled", "filled": "3", "remaining": "0", "cancelled_quantity": "7", "average_price": "8000"}
+  ],
+  "expected": {
+    "intent_outcome": "accepted",
+    "broker_order_id": "BR-42",
+    "submit_calls": 1,
+    "cancel_calls": 1,
+    "unique_fills": 1,
+    "status": "cancelled",
+    "filled": "3",
+    "remaining": "0",
+    "cancelled_quantity": "7",
+    "average_price": "8000"
+  }
+}
