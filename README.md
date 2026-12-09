@@ -2,7 +2,9 @@
 
 업비트 메인포켓의 원화 현물용 Rust 거래 서비스다. Telegram에서 종목명이나 코드를 받아 실계좌당 한 종목을 운용하며, 주문과 체결 상태를 PostgreSQL에 보관한다.
 
-**기본 설정은 실매수·실매도 허용, 손절 1%, 익절 1%, Telegram 연결 끔이다.** 계좌에 보유분이 있으면 Telegram 메시지 없이도 시장가 매도가 발생할 수 있다. 조회만 확인하려면 기동 전에 [config.yaml](config.yaml)의 `trading.buy_enabled`와 `trading.sell_enabled`를 모두 `false`로 설정한다.
+**기본 매매 설정은 실매수·실매도 허용, 손절 1%, 익절 1%다.** 계좌에 보유분이 있으면 Telegram 메시지 없이도 시장가 매도가 발생할 수 있다. 조회만 확인하려면 기동 전에 [config.yaml](config.yaml)의 `trading.buy_enabled`와 `trading.sell_enabled`를 모두 `false`로 설정한다.
+
+[Telegram 메시지 발송 조건과 예시](docs/telegram-messages.md)에서 🔄 종목 교체, 🚨 긴급 매도, 📉 손절·📈 익절 알림과 `전일평가액 : 확인불가` 등 계좌 보고의 표시 형식을 확인할 수 있다.
 
 ## 계좌 없이 실행 확인
 

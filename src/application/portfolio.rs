@@ -143,12 +143,12 @@ impl<B: Broker> Runtime<'_, B> {
         );
         let Some((source, qty)) = held.first_key_value() else {
             return Ok(format!(
-                "{target} 매수 · {}",
+                "🛒 시장가 매수 : {target} · {}",
                 describe(self.buy_cash(buy, Some(sent_at)).await?)
             ));
         };
         if source == &target {
-            return Ok(format!("{target} 이미 보유 중입니다"));
+            return Ok(format!("📌 이미 보유 중인 종목 : {target}"));
         }
         // Validate the destination even when sale proceeds are needed to buy one unit.
         let terms = self.terms(&buy, None).await?;
@@ -167,7 +167,7 @@ impl<B: Broker> Runtime<'_, B> {
             self.clear_switch().await?;
         }
         Ok(format!(
-            "{target} 교체 요청 · {source} 전량 매도 · {}",
+            "🔄 교체 대상 : {target} · 전량 매도 : {source} · {}",
             describe(result)
         ))
     }
@@ -195,7 +195,7 @@ impl<B: Broker> Runtime<'_, B> {
             sqlx::query("INSERT INTO pending_liquidations(account_key,request_id,watched_order) VALUES($1,$2,$3) ON CONFLICT(account_key) DO NOTHING")
                 .bind(&self.journal.account).bind(id).bind(order).execute(&mut self.journal.db).await?;
             return Ok(format!(
-                "교체 매수를 해제했습니다. {symbol} 시장가 주문 결과를 확인한 뒤 남은 보유분을 청산합니다"
+                "⏳ 긴급 매도 대기 : {symbol} · 교체 매수를 해제했습니다. 시장가 주문 결과를 확인한 뒤 남은 보유분을 청산합니다"
             ));
         }
         let held = self.available_inventory().await?;
@@ -212,7 +212,7 @@ impl<B: Broker> Runtime<'_, B> {
             if only.is_none() {
                 self.clear_switch().await?;
             }
-            return Ok("보유 종목이 없습니다".into());
+            return Ok("📭 보유 종목 : 없음".into());
         };
         ensure!(held.len() == 1, "여러 종목이 있어 전량 매도를 중단했습니다");
         ensure!(
@@ -223,7 +223,7 @@ impl<B: Broker> Runtime<'_, B> {
         let mut sell = self.spot_intent(&format!("{id}s"), symbol, Side::Sell)?;
         sell.quantity = qty.clone();
         Ok(format!(
-            "{symbol} 전량 매도 · {}",
+            "🚨 긴급 전량 매도 : {symbol} · {}",
             describe(self.dispatch(&sell, None, None, true, None).await?)
         ))
     }
@@ -249,7 +249,7 @@ impl<B: Broker> Runtime<'_, B> {
         .fetch_one(&mut self.journal.db)
         .await?;
         let message = if already_sent || (side == "SELL" && status == "filled") {
-            "긴급 매도 주문이 이미 처리되었습니다".into()
+            "✅ 긴급 매도 : 이미 처리한 주문입니다".into()
         } else {
             let held = self.available_inventory().await?;
             if side == "BUY" && filled.is_some_and(|n| n > 0) && !held.contains_key(&symbol) {
@@ -293,7 +293,7 @@ impl<B: Broker> Runtime<'_, B> {
                 let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM order_intents WHERE account_key=$1 AND client_order_id=$2)")
                     .bind(&self.journal.account).bind(&buy.client_order_id).fetch_one(&mut self.journal.db).await?;
                 if recorded {
-                    "교체 매수 주문은 이미 기록됐습니다".into()
+                    "📋 교체 매수 : 이미 기록한 주문입니다".into()
                 } else {
                     let held = self.available_inventory().await?;
                     if held.len() == 1 && held.contains_key(&source) {
@@ -301,15 +301,15 @@ impl<B: Broker> Runtime<'_, B> {
                     }
                     if held.is_empty() {
                         format!(
-                            "{target} 교체 매수 · {}",
+                            "🛒 교체 매수 : {target} · {}",
                             describe(self.buy_cash(buy, None).await?)
                         )
                     } else {
-                        "매도 후 다른 보유 종목이 발견되어 교체를 중단했습니다".into()
+                        "⛔ 교체 중단 : 매도 후 다른 보유 종목이 발견됐습니다".into()
                     }
                 }
             }
-            _ => "전량 매도 체결을 확인하지 못해 교체를 종료했습니다".into(),
+            _ => "⛔ 교체 종료 : 전량 매도 체결을 확인하지 못했습니다".into(),
         };
         self.clear_switch().await?;
         Ok(Some(msg))
@@ -318,10 +318,10 @@ impl<B: Broker> Runtime<'_, B> {
 
 fn describe(outcome: SubmitOutcome) -> String {
     match outcome {
-        SubmitOutcome::Accepted(id) => format!("주문 접수 {id}"),
-        SubmitOutcome::Unknown => "접수 미확정 · 계좌의 추가 주문을 중단합니다".into(),
+        SubmitOutcome::Accepted(id) => format!("주문 접수 : {id}"),
+        SubmitOutcome::Unknown => "⚠️ 접수 미확정 : 계좌의 추가 주문을 중단합니다".into(),
         SubmitOutcome::Rejected(reason) | SubmitOutcome::Blocked(reason) => {
-            format!("주문 중단 · {reason}")
+            format!("⛔ 주문 중단 : {reason}")
         }
     }
 }
@@ -550,10 +550,9 @@ pub(super) mod tests {
         };
         v.held.lock().unwrap().insert("OLD".into(), 8.into());
         let mut rt = Runtime::start(&storage, "acct", &v, policy.clone()).await?;
-        assert!(
-            rt.select_position("same", "기존 종목", Utc::now())
-                .await?
-                .contains("보유")
+        assert_eq!(
+            rt.select_position("same", "기존 종목", Utc::now()).await?,
+            "📌 이미 보유 중인 종목 : OLD"
         );
         assert!(
             rt.select_position("rotate", "새 종목", Utc::now())

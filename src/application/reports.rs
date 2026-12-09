@@ -268,7 +268,7 @@ async fn fills(
 fn amount(value: Option<&BigDecimal>, currency: Option<&str>) -> String {
     match (value, currency) {
         (Some(value), Some(unit)) => format!("{} {unit}", value.normalized()),
-        _ => "확인 불가".into(),
+        _ => "확인불가".into(),
     }
 }
 
@@ -350,16 +350,16 @@ pub async fn claim(
     let unit = currency.as_deref();
     let percent = match (delta.as_ref(), prior.as_ref()) {
         (Some(d), Some(p)) if p > 0 => format!("{}%", ((d * 100u8) / p).round(2)),
-        _ => "확인 불가".into(),
+        _ => "확인불가".into(),
     };
     let (title, baseline) = match &slot.kind {
-        ReportKind::Daily => ("일일 계좌 보고".into(), "전일 평가액"),
-        ReportKind::Evening => ("저녁 평가 비교".into(), "아침 평가액"),
-        ReportKind::SessionStart(name) => (format!("{name} 세션 시작"), "기준 평가액"),
-        ReportKind::SessionEnd(name) => (format!("{name} 세션 종료"), "기준 평가액"),
+        ReportKind::Daily => ("📊 일일 계좌 보고".into(), "전일평가액"),
+        ReportKind::Evening => ("🌙 저녁 평가 비교".into(), "아침평가액"),
+        ReportKind::SessionStart(name) => (format!("🔔 {name} 세션 시작"), "기준평가액"),
+        ReportKind::SessionEnd(name) => (format!("🏁 {name} 세션 종료"), "기준평가액"),
     };
     let mut message = format!(
-        "{} {title}\n{baseline} {}\n현재 평가액 {}\n증감 {} ({percent})\n확인 체결 주문 · 매수 {}건 ({}) · 매도 {}건 ({})\n체결 수수료 {}",
+        "{title} : {}\n{baseline} : {}\n현재평가액 : {}\n평가액 증감 : {}\n증감률 : {percent}\n매수 체결 : {}건 ({})\n매도 체결 : {}건 ({})\n체결 수수료 : {}",
         slot.day,
         amount(prior.as_ref(), unit),
         amount(equity, unit),
@@ -371,7 +371,7 @@ pub async fn claim(
         amount(stats.fees.as_ref(), unit),
     );
     if let Some(reason) = issue {
-        message.push_str(&format!("\n{reason}"));
+        message.push_str(&format!("\n⚠️ 평가 상태 : {reason}"));
     }
     Ok(Some(message))
 }

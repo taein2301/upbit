@@ -243,7 +243,7 @@ async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() 
         .and_utc();
     let yesterday = morning - TimeDelta::days(1);
     let previous = slot(ReportKind::Daily, yesterday - TimeDelta::days(1), yesterday);
-    reports::claim(
+    let first = reports::claim(
         db,
         ACCOUNT,
         ID,
@@ -251,7 +251,12 @@ async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() 
         Some(&valuation(yesterday, 1000, "USD")),
         yesterday,
     )
-    .await?;
+    .await?
+    .unwrap();
+    assert!(first.starts_with(&format!(
+        "📊 일일 계좌 보고 : {}\n전일평가액 : 확인불가\n현재평가액 : 1000 USD\n",
+        previous.day
+    )));
     insert_order(db, "A", "BUY", 3).await?;
     fill(db, "A", 1, 10, "partially_filled").await?;
     fill(db, "A", 1, 10, "partially_filled").await?;
@@ -273,12 +278,15 @@ async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() 
     )
     .await?
     .unwrap();
-    assert!(message.contains("50 USD (5.00%)"), "{message}");
     assert!(
-        message.contains("매수 1건 (36 USD) · 매도 1건 (30 USD)"),
+        message.contains("평가액 증감 : 50 USD\n증감률 : 5.00%"),
         "{message}"
     );
-    assert!(message.contains("체결 수수료 1.25 USD"), "{message}");
+    assert!(
+        message.contains("매수 체결 : 1건 (36 USD)\n매도 체결 : 1건 (30 USD)"),
+        "{message}"
+    );
+    assert!(message.contains("체결 수수료 : 1.25 USD"), "{message}");
     assert!(!reports::pending(db, ACCOUNT, &today).await?);
     assert!(
         reports::claim(db, ACCOUNT, ID, &today, None, morning)
@@ -298,7 +306,7 @@ async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() 
         )
         .await?
         .unwrap()
-        .contains("아침 평가액 1050 USD")
+        .contains("아침평가액 : 1050 USD")
     );
     let next = morning + TimeDelta::days(1);
     let tomorrow = slot(ReportKind::Daily, morning, next);
@@ -312,7 +320,7 @@ async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() 
     )
     .await?
     .unwrap();
-    assert!(message.contains("통화 변경 감지") && message.contains("현재 평가액 확인 불가"));
+    assert!(message.contains("통화 변경 감지") && message.contains("현재평가액 : 확인불가"));
     let close = next + TimeDelta::hours(8);
     assert!(
         reports::claim(
@@ -437,10 +445,10 @@ async fn report_intervals_use_broker_notional_and_preserve_missing_fee_or_amount
     .await?
     .unwrap();
     assert!(
-        msg.contains("매수 1건 (2600 USD) · 매도 1건 (확인 불가)"),
+        msg.contains("매수 체결 : 1건 (2600 USD)\n매도 체결 : 1건 (확인불가)"),
         "{msg}"
     );
-    assert!(msg.contains("체결 수수료 확인 불가"));
+    assert!(msg.contains("체결 수수료 : 확인불가"));
     test.done().await
 }
 

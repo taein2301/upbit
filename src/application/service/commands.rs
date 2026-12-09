@@ -1,4 +1,4 @@
-use super::{Monitor, Notifications};
+use super::{CommandOutput, Monitor, Notifications};
 use crate::{
     adapters::{control::ControlCommand, telegram::NotificationKind as N},
     application::{
@@ -12,14 +12,30 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 fn submitted(result: SubmitOutcome, cfg: &Config, n: &Notifications) -> String {
-    let (kind, text) = match result {
-        SubmitOutcome::Accepted(id) => (N::OrderTracking, format!("주문 접수 {id}")),
-        SubmitOutcome::Unknown => (N::OrderUnknown, "주문 접수 미확정".into()),
-        SubmitOutcome::Rejected(reason) => (N::OrderRejected, format!("거래소 거절: {reason}")),
-        SubmitOutcome::Blocked(reason) => (N::OrderRejected, format!("주문 차단: {reason}")),
+    let (kind, notice, reply) = match result {
+        SubmitOutcome::Accepted(id) => (
+            N::OrderTracking,
+            format!("📨 주문 접수 : {id}"),
+            format!("주문 접수 {id}"),
+        ),
+        SubmitOutcome::Unknown => (
+            N::OrderUnknown,
+            "⚠️ 주문 접수 : 미확정".into(),
+            "주문 접수 미확정".into(),
+        ),
+        SubmitOutcome::Rejected(reason) => (
+            N::OrderRejected,
+            format!("❌ 거래소 거절 : {reason}"),
+            format!("거래소 거절: {reason}"),
+        ),
+        SubmitOutcome::Blocked(reason) => (
+            N::OrderRejected,
+            format!("⛔ 주문 차단 : {reason}"),
+            format!("주문 차단: {reason}"),
+        ),
     };
-    n.notify(cfg, kind, &text);
-    text
+    n.notify(cfg, kind, &notice);
+    reply
 }
 
 fn local_submission(result: SubmitOutcome, cfg: &Config, n: &Notifications) -> Result<String> {
@@ -40,10 +56,24 @@ async fn reconcile<B: Broker>(
     m: &mut Monitor,
     cfg: &Config,
     n: &Notifications,
+    output: CommandOutput,
 ) -> Result<String> {
     rt.recover().await?;
     rt.track_open().await?;
-    m.reconcile(rt, cfg, Some(n)).await
+    let (count, blocked) = m.reconcile(rt, cfg, Some(n)).await?;
+    let total = blocked.len();
+    let symbols = blocked.join(", ");
+    Ok(match output {
+        CommandOutput::Terminal => format!("계좌 대조 {count}종목, 차단 {total}종목 {symbols}"),
+        CommandOutput::Telegram => {
+            let symbols = if blocked.is_empty() {
+                "없음"
+            } else {
+                &symbols
+            };
+            format!("🔍 계좌 대조 : {count}종목 · 차단 : {total}종목 · 차단 종목 : {symbols}")
+        }
+    })
 }
 
 pub(super) async fn local_command<B: Broker>(
@@ -55,7 +85,7 @@ pub(super) async fn local_command<B: Broker>(
     n: &Notifications,
 ) -> Result<String> {
     if cmd == ControlCommand::Status {
-        return m.status(rt, cfg).await;
+        return m.status(rt, cfg, CommandOutput::Terminal).await;
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO local_operator_requests (account_key,operator_uid,request,reason)
@@ -83,7 +113,11 @@ pub(super) async fn local_command<B: Broker>(
     .is_err()
     {
         let detail = format!("로컬 명령 {id} 결과 기록 실패 · {text}");
-        n.notify(cfg, N::RuntimeError, &detail);
+        n.notify(
+            cfg,
+            N::RuntimeError,
+            &format!("❌ 로컬 명령 기록 실패 : {id} · 처리 결과 : {text}"),
+        );
         anyhow::bail!(detail);
     }
     result
@@ -97,7 +131,7 @@ async fn apply_local<B: Broker>(
     n: &Notifications,
 ) -> Result<String> {
     Ok(match cmd {
-        ControlCommand::Status => m.status(rt, cfg).await?,
+        ControlCommand::Status => m.status(rt, cfg, CommandOutput::Terminal).await?,
         ControlCommand::Quote { symbol } => {
             use crate::domain::MarketQuote;
             rt.check_lock().await?;
@@ -122,7 +156,7 @@ async fn apply_local<B: Broker>(
                 "available":s.available, "open_orders":s.open_orders, "blocked":reconciliation.reason}).to_string()
         }
         ControlCommand::Reload => reload(rt, cfg).await?,
-        ControlCommand::Reconcile => reconcile(rt, m, cfg, n).await?,
+        ControlCommand::Reconcile => reconcile(rt, m, cfg, n, CommandOutput::Terminal).await?,
         ControlCommand::Submit { intent } => local_submission(rt.submit(&intent).await?, cfg, n)?,
         ControlCommand::Revise { original, intent } => {
             local_submission(rt.revise(&original, &intent).await?, cfg, n)?
@@ -139,7 +173,7 @@ async fn apply_local<B: Broker>(
                             n.notify(
                                 cfg,
                                 N::RuntimeError,
-                                &format!("취소 상태 확인 지연 {id}: {e}"),
+                                &format!("⏳ 취소 상태 확인 지연 : {id} · 사유 : {e}"),
                             );
                             break;
                         }
@@ -159,7 +193,11 @@ async fn apply_local<B: Broker>(
             .await?;
             let text = format!("취소 요청 {id}: {result:?} · 주문 상태 {status}");
             if result == CancelOutcome::Unknown {
-                n.notify(cfg, N::OrderUnknown, &text);
+                n.notify(
+                    cfg,
+                    N::OrderUnknown,
+                    &format!("⚠️ 취소 접수 미확정 : {id} · 주문 상태 : {status}"),
+                );
                 anyhow::bail!(text);
             }
             text
@@ -176,18 +214,18 @@ pub(super) async fn telegram_command<B: Broker>(
 ) -> Result<String> {
     Ok(match &req.command {
         OperatorCommand::Help => HELP_TEXT.into(),
-        OperatorCommand::Notice(text) => text.clone(),
-        OperatorCommand::Status => m.status(rt, cfg).await?,
+        OperatorCommand::Notice(text) => format!("⚠️ 명령 안내 : {text}"),
+        OperatorCommand::Status => m.status(rt, cfg, CommandOutput::Telegram).await?,
         OperatorCommand::SetBuyStop(true) => {
             rt.clear_switch().await?;
-            "운영자 신규 매수 중단".into()
+            "⏸️ 신규 매수 : 운영자 중단".into()
         }
         OperatorCommand::SetBuyStop(false) => format!(
-            "운영자 매수 중단 해제 · 설정 매수 {}",
+            "▶️ 운영자 매수 중단 : 해제 · 설정 매수 : {}",
             cfg.policy.buy_enabled
         ),
-        OperatorCommand::Reload => reload(rt, cfg).await?,
-        OperatorCommand::Reconcile => reconcile(rt, m, cfg, n).await?,
+        OperatorCommand::Reload => format!("🔄 설정 갱신 : {}", reload(rt, cfg).await?),
+        OperatorCommand::Reconcile => reconcile(rt, m, cfg, n, CommandOutput::Telegram).await?,
         OperatorCommand::Liquidate => rt.liquidate(&req.client_order_id, None).await?,
         OperatorCommand::ManualBuy { symbol, sent_at } => {
             rt.select_position(&req.client_order_id, symbol, *sent_at)

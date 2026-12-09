@@ -105,7 +105,7 @@ pub async fn run_scheduler<B: Broker>(
                     calendar_failed = true;
                     let notice = (
                         NotificationKind::RuntimeError,
-                        format!("보고 달력 조회 실패 · {error}"),
+                        format!("⚠️ 보고 달력 조회 실패 : {error}"),
                     );
                     if results.try_send(notice).is_err() {
                         log::warn!("report calendar unavailable: {error}");
@@ -120,7 +120,7 @@ pub async fn run_scheduler<B: Broker>(
                 Ok(None) => continue,
                 Err(err) => (
                     NotificationKind::RuntimeError,
-                    format!("보고서 생성 실패 · {err}"),
+                    format!("⚠️ 보고서 생성 실패 : {err}"),
                 ),
             };
             match timeout(Duration::from_secs(1), results.send(notice)).await {

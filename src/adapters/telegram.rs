@@ -228,6 +228,7 @@ impl Telegram {
             "invalid Telegram token format"
         );
         ensure!(chat_id != 0, "invalid Telegram chat ID");
+        let app_name = app_name.to_uppercase();
         ensure!(
             !app_name.trim().is_empty()
                 && app_name.encode_utf16().count() <= 4091

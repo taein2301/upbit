@@ -1,17 +1,18 @@
 pub use crate::adapters::telegram::{OperatorStore, load_buy_stop};
 use chrono::{DateTime, TimeDelta, Utc};
 
-pub const HELP_TEXT: &str = "/status 상태 조회
-/help 명령 안내
-/stop 신규 매수 중단
-/start 신규 매수 재개 (설정의 매수 OFF 우선)
-/reconcile 주문 복구·계좌 대조
-/reload 매매 스위치·손절률·익절률·알림 모드 갱신
-X — 보유분 전량 긴급 시장가 매도
-x 종목명 또는 x 코드 — 해당 보유 종목 긴급 시장가 매도
-종목명 또는 코드 — 시장가 매수 또는 종목 교체
-토스·키움 예시: 엘지씨엔에스
-업비트 예시: 비트코인, 이더리움, 이더리얼 (이더리움과 동일)";
+pub const HELP_TEXT: &str = "📖 명령 안내
+/status : 상태 조회
+/help : 명령 안내
+/stop : 신규 매수 중단
+/start : 신규 매수 재개 (설정의 매수 OFF 우선)
+/reconcile : 주문 복구·계좌 대조
+/reload : 매매 스위치·손절률·익절률·알림 모드 갱신
+X : 보유분 전량 긴급 시장가 매도
+x 종목명 또는 x 코드 : 해당 보유 종목 긴급 시장가 매도
+종목명 또는 코드 : 시장가 매수 또는 종목 교체
+토스·키움 예시 : 엘지씨엔에스
+업비트 예시 : 비트코인, 이더리움, 이더리얼 (이더리움과 동일)";
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum OperatorCommand {

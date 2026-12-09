@@ -61,7 +61,7 @@ impl MockApi {
     }
 
     async fn client(&self, chat: i64) -> Result<Telegram> {
-        Telegram::connect_at(&self.base, "501:mock-token", chat, "주식봇").await
+        Telegram::connect_at(&self.base, "501:mock-token", chat, "ToSs-주식봇").await
     }
 }
 
@@ -129,7 +129,7 @@ async fn quiet_hours_and_modes_filter_alerts_while_replies_reach_the_configured_
             )
             .await?
     );
-    telegram.reply("현재 상태").await?;
+    telegram.reply("상태: ready").await?;
     assert!(
         telegram
             .notify(
@@ -144,11 +144,11 @@ async fn quiet_hours_and_modes_filter_alerts_while_replies_reach_the_configured_
     let requests = api.requests.await??;
     assert_eq!(
         requests[1].1,
-        json!({"chat_id":7,"text":"[주식봇]\n현재 상태"})
+        json!({"chat_id":7,"text":"[TOSS-주식봇]\n상태: ready"})
     );
     assert_eq!(
         requests[2].1,
-        json!({"chat_id":7,"text":"[주식봇]\n미확정"})
+        json!({"chat_id":7,"text":"[TOSS-주식봇]\n미확정"})
     );
     Ok(())
 }

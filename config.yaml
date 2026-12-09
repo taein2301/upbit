@@ -1,5 +1,5 @@
 app:
-  name: upbit-prod
+  name: upbit
 trading:
   mode: live
   buy_enabled: true

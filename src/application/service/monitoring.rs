@@ -1,4 +1,4 @@
-use super::notifications::Notifications;
+use super::{CommandOutput, notifications::Notifications};
 use crate::{
     adapters::telegram::NotificationKind as N,
     application::{Broker, Runtime, SubmitOutcome, price_exit::ExitPosition, reconcile},
@@ -35,7 +35,7 @@ impl Monitor {
         rt: &mut Runtime<'_, B>,
         config: &Config,
         notices: Option<&Notifications>,
-    ) -> Result<String> {
+    ) -> Result<(usize, Vec<String>)> {
         let previous = reconcile::blocked_symbols(&mut rt.journal.db, &rt.journal.account).await?;
         let mut symbols: BTreeSet<_> =
             reconcile::symbols_to_reconcile(&mut rt.journal.db, &rt.journal.account)
@@ -95,25 +95,23 @@ impl Monitor {
                 self.feeds.remove(symbol);
             }
             if result.blocked {
-                let reason = result.reason.unwrap_or_else(|| "확인 불가".into());
+                let reason = result.reason.unwrap_or_else(|| "확인불가".into());
                 if !previous.iter().any(|(s, r)| s == symbol && r == &reason) {
-                    let text = format!("계좌 대조 차단 {symbol}: {reason}");
                     if let Some(n) = notices {
-                        n.notify(config, N::ReconcileBlocked, &text);
+                        n.notify(
+                            config,
+                            N::ReconcileBlocked,
+                            &format!("⛔ 계좌 대조 차단 : {symbol} · 사유 : {reason}"),
+                        );
                     } else {
-                        eprintln!("WARN {text}");
+                        eprintln!("WARN 계좌 대조 차단 {symbol}: {reason}");
                     }
                 }
-                blocked.push(symbol.as_str());
+                blocked.push(symbol.clone());
             }
         }
         self.last_reconciliation = Some(Instant::now());
-        Ok(format!(
-            "계좌 대조 {}종목, 차단 {}종목 {}",
-            symbols.len(),
-            blocked.len(),
-            blocked.join(", ")
-        ))
+        Ok((symbols.len(), blocked))
     }
 
     async fn quotes<B: Broker>(
@@ -156,11 +154,11 @@ impl Monitor {
             if delayed != state.delayed {
                 state.delayed = delayed;
                 let (kind, label) = if delayed {
-                    (N::QuoteDelayed, "시세 지연")
+                    (N::QuoteDelayed, "⏳ 시세 지연")
                 } else {
-                    (N::QuoteResumed, "시세 수신 재개")
+                    (N::QuoteResumed, "📡 시세 수신 재개")
                 };
-                notices.notify(config, kind, &format!("{label} {symbol}"));
+                notices.notify(config, kind, &format!("{label} : {symbol}"));
             }
         }
     }
@@ -169,6 +167,7 @@ impl Monitor {
         &self,
         rt: &mut Runtime<'_, B>,
         config: &Config,
+        output: CommandOutput,
     ) -> Result<String> {
         let blocked = reconcile::blocked_symbols(&mut rt.journal.db, &rt.journal.account).await?;
         let count = rt.journal.open_orders().await?.len();
@@ -195,20 +194,35 @@ impl Monitor {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(format!(
-            "{}\n매수 {} · 매도 {} · 운영자 매수 중단 {}\n미체결 {count} · 접수 미확정 {unknown}\n최근 차단 {}\n계좌 불일치 {}\n최근 시세 {}",
-            config.name,
-            rt.policy.buy_enabled,
-            rt.policy.sell_enabled,
-            stopped,
-            last.as_deref().unwrap_or("없음"),
-            blocked
-                .into_iter()
-                .map(|(s, r)| format!("{s} ({r})"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            feed
-        ))
+        let blocked = blocked
+            .into_iter()
+            .map(|(s, r)| format!("{s} ({r})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let last = last.as_deref().unwrap_or("없음");
+        let buy = rt.policy.buy_enabled;
+        let sell = rt.policy.sell_enabled;
+        Ok(match output {
+            CommandOutput::Terminal => format!(
+                "{}\n매수 {buy} · 매도 {sell} · 운영자 매수 중단 {stopped}\n미체결 {count} · 접수 미확정 {unknown}\n최근 차단 {last}\n계좌 불일치 {blocked}\n최근 시세 {feed}",
+                config.name
+            ),
+            CommandOutput::Telegram => {
+                let blocked = if blocked.is_empty() {
+                    "없음"
+                } else {
+                    &blocked
+                };
+                let feed = if feed.is_empty() {
+                    "없음"
+                } else {
+                    feed.trim_end()
+                };
+                format!(
+                    "📋 운영 상태\n매수 허용 : {buy}\n매도 허용 : {sell}\n운영자 매수 중단 : {stopped}\n미체결 : {count}건\n접수 미확정 : {unknown}건\n최근 차단 : {last}\n계좌 불일치 : {blocked}\n최근 시세 : {feed}"
+                )
+            }
+        })
     }
 
     async fn progress<B: Broker>(
@@ -250,7 +264,7 @@ impl Monitor {
                         notices.notify(
                             config,
                             N::RuntimeError,
-                            &format!("주문 {id} 추적 지연: {err}"),
+                            &format!("⏳ 주문 추적 지연 : {id} · 사유 : {err}"),
                         );
                     }
                     continue;
@@ -258,21 +272,21 @@ impl Monitor {
                 self.retry_after.remove(&id);
                 let after = Self::progress(rt, &id).await?;
                 if after != before {
-                    let kind = match after.0.as_str() {
-                        "partially_filled" => N::PartialFill,
-                        "filled" => N::Filled,
-                        _ => N::OrderTracking,
+                    let (kind, label) = match after.0.as_str() {
+                        "partially_filled" => (N::PartialFill, "⏳ 부분 체결"),
+                        "filled" => (N::Filled, "✅ 전량 체결"),
+                        _ => (N::OrderTracking, "📋 주문 추적"),
                     };
                     notices.notify(
                         config,
                         kind,
                         &format!(
-                            "주문 {id} {} · 누적 체결 {}",
+                            "{label} : {id} · 주문 상태 : {} · 누적 체결 : {}",
                             after.0,
                             after
                                 .1
                                 .map(|q| q.to_string())
-                                .unwrap_or_else(|| "확인 불가".into())
+                                .unwrap_or_else(|| "확인불가".into())
                         ),
                     );
                 }
@@ -292,16 +306,27 @@ impl Monitor {
             match rt.price_exit(position, &config.strategy).await {
                 Ok(Some((reason, result))) => {
                     let (kind, detail) = match result {
-                        SubmitOutcome::Accepted(id) => (N::OrderTracking, format!("접수 {id}")),
-                        SubmitOutcome::Unknown => (N::OrderUnknown, "접수 미확정".to_owned()),
-                        SubmitOutcome::Rejected(r) | SubmitOutcome::Blocked(r) => {
-                            (N::OrderRejected, r)
+                        SubmitOutcome::Accepted(id) => {
+                            (N::OrderTracking, format!("주문 접수 : {id}"))
+                        }
+                        SubmitOutcome::Unknown => {
+                            (N::OrderUnknown, "⚠️ 주문 접수 : 미확정".to_owned())
+                        }
+                        SubmitOutcome::Rejected(r) => {
+                            (N::OrderRejected, format!("❌ 거래소 거절 : {r}"))
+                        }
+                        SubmitOutcome::Blocked(r) => {
+                            (N::OrderRejected, format!("⛔ 주문 차단 : {r}"))
                         }
                     };
+                    let icon = if reason == "손절" { "📉" } else { "📈" };
                     notices.notify(
                         config,
                         kind,
-                        &format!("{reason} · {} 시장가 전량 매도 · {detail}", position.symbol),
+                        &format!(
+                            "{icon} {reason} 시장가 전량 매도 : {} · {detail}",
+                            position.symbol
+                        ),
                     );
                     self.exit_position = None;
                     self.exit_error = None;

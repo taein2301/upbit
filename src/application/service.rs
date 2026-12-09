@@ -22,6 +22,12 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 
+#[derive(Clone, Copy)]
+enum CommandOutput {
+    Terminal,
+    Telegram,
+}
+
 pub const STARTUP_VERSION: &str = "V26120723";
 
 /// Register an authenticated broker in the clone's bootstrap and call this
@@ -133,7 +139,7 @@ async fn serve<B: Broker>(
     notices.notify(
         &config,
         N::Startup,
-        &format!("서비스 시작 {STARTUP_VERSION}"),
+        &format!("🟢 서비스 시작 : {STARTUP_VERSION}"),
     );
     let mut replay = Replay::Submit;
     let mut tick = interval(Duration::from_secs(1));
@@ -194,7 +200,7 @@ async fn serve<B: Broker>(
                                 Err(error) => {
                                     rt.check_lock().await?;
                                     rt.clear_liquidation().await?;
-                                    notices.reply(format!("긴급 매도 중단 · {error}"));
+                                    notices.reply(format!("🚨 긴급 매도 중단 : {error}"));
                                 }
                             }
                             match rt.advance_switch().await {
@@ -203,7 +209,7 @@ async fn serve<B: Broker>(
                                 Err(error) => {
                                     rt.check_lock().await?;
                                     rt.clear_switch().await?;
-                                    notices.reply(format!("교체 중단 · {error}"));
+                                    notices.reply(format!("⛔ 교체 중단 : {error}"));
                                 }
                             }
                         }
@@ -238,7 +244,7 @@ async fn serve<B: Broker>(
                                 &notices,
                             )
                             .await
-                            .unwrap_or_else(|e| format!("요청 처리 실패: {e}"));
+                            .unwrap_or_else(|e| format!("❌ 요청 처리 실패 : {e}"));
                             store.finish(&request, &answer).await?;
                             notices.reply(answer);
                         }
@@ -270,12 +276,12 @@ async fn serve<B: Broker>(
     eprintln!("CRITICAL {} shutting down", config.name);
     if let Err(error) = &result {
         let message = match error.downcast_ref::<super::FatalBrokerError>() {
-            Some(fatal) => format!("브로커 호출 중단 · {fatal}"),
-            None => "런타임 오류로 종료합니다".to_owned(),
+            Some(fatal) => format!("🚨 브로커 호출 중단 : {fatal}"),
+            None => "🚨 서비스 종료 사유 : 런타임 오류".to_owned(),
         };
         notices.notify(&config, N::RuntimeError, &message);
     }
-    notices.notify(&config, N::Shutdown, "서비스 종료");
+    notices.notify(&config, N::Shutdown, "🔴 서비스 상태 : 종료");
     let closed = rt.shutdown().await;
     notices.drain().await;
     result.and(closed)
