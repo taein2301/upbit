@@ -18,8 +18,8 @@ pub enum FatalBrokerError {
 impl fmt::Display for FatalBrokerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Authentication => "broker authentication is no longer valid",
-            Self::AccountMismatch => "broker response belongs to another account",
+            Self::Authentication => "거래소 인증이 더 이상 유효하지 않습니다",
+            Self::AccountMismatch => "거래소가 응답한 계좌와 서비스에 등록된 계좌가 다릅니다",
         })
     }
 }
@@ -71,6 +71,14 @@ impl<'a, B> BrokerSession<'a, B> {
 }
 
 impl<B: Broker> Broker for BrokerSession<'_, B> {
+    async fn refresh_symbol_names(&self) -> Result<()> {
+        self.call(|| self.adapter.refresh_symbol_names()).await
+    }
+
+    fn symbol_name(&self, symbol: &str) -> Option<String> {
+        self.adapter.symbol_name(symbol)
+    }
+
     async fn resolve_symbol(&self, input: &str) -> Result<String> {
         self.call(|| self.adapter.resolve_symbol(input)).await
     }
@@ -116,6 +124,12 @@ impl<B: Broker> Broker for BrokerSession<'_, B> {
 
     async fn market_quote(&self, symbol: &str) -> Result<MarketQuote> {
         self.call(|| self.adapter.market_quote(symbol)).await
+    }
+
+    async fn startup_assets(&self) -> Result<super::reports::StartupAssets> {
+        let assets = self.call(|| self.adapter.startup_assets()).await?;
+        self.check_account(&assets.canonical_account)?;
+        Ok(assets)
     }
 
     fn report_calendar(&self) -> Option<&dyn ReportCalendar> {

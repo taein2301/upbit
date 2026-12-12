@@ -14,6 +14,36 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+/// Only static identifiers enter request logs. Account, order and token values
+/// in URLs, headers and request bodies stay outside this descriptor.
+#[derive(Clone, Copy, Debug)]
+pub struct ApiOperation {
+    venue_method: &'static str,
+    pub id: &'static str,
+    name: &'static str,
+}
+
+impl ApiOperation {
+    pub const fn new(venue_method: &'static str, id: &'static str, name: &'static str) -> Self {
+        Self {
+            venue_method,
+            id,
+            name,
+        }
+    }
+}
+
+impl std::fmt::Display for ApiOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}={} ({})", self.venue_method, self.id, self.name)
+    }
+}
+
+pub struct ApiResponse {
+    pub operation: ApiOperation,
+    pub raw: Response,
+}
+
 pub struct Http {
     pub client: reqwest::Client,
     next: Mutex<Instant>,
@@ -33,32 +63,130 @@ impl Http {
         })
     }
 
-    pub async fn send(&self, request: RequestBuilder) -> Result<Response> {
+    pub async fn send(
+        &self,
+        operation: ApiOperation,
+        request: RequestBuilder,
+    ) -> Result<ApiResponse> {
         let mut next = self.next.lock().await;
         sleep_until(*next).await;
         *next = Instant::now() + self.spacing;
         drop(next);
-        request
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("broker connection failed"))
+        log::trace!("거래소 요청 전송 · {operation}");
+        let started = Instant::now();
+        let response = request.send().await.map_err(|error| {
+            let reason = if error.is_timeout() {
+                "응답 대기 시간 초과"
+            } else if error.is_connect() {
+                "서버 연결 실패"
+            } else {
+                "요청 전송 실패"
+            };
+            let elapsed = started.elapsed().as_millis();
+            let detail = format!("{operation} · {reason} · 소요={elapsed}ms");
+            log::warn!("거래소 통신 실패 · {detail}");
+            anyhow::anyhow!(detail)
+        })?;
+        log::debug!(
+            "거래소 응답 수신 · {operation} · HTTP {} · 소요={}ms",
+            response.status().as_u16(),
+            started.elapsed().as_millis()
+        );
+        Ok(ApiResponse {
+            operation,
+            raw: response,
+        })
     }
 }
 
-pub async fn success(response: Response) -> Result<Value> {
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(FatalBrokerError::Authentication.into());
+/// Format only documented code fields. JSON formatting preserves both the type and the
+/// spelling of string codes, while escaping embedded line breaks in the log.
+pub fn broker_response_error(
+    operation: ApiOperation,
+    status: reqwest::StatusCode,
+    body: &Value,
+) -> anyhow::Error {
+    response_error(operation, status, body, false)
+}
+
+fn response_error(
+    operation: ApiOperation,
+    status: reqwest::StatusCode,
+    body: &Value,
+    oauth: bool,
+) -> anyhow::Error {
+    use std::fmt::Write;
+    let mut detail = format!("{operation} · HTTP {}", status.as_u16());
+    for (name, value) in [
+        ("return_code", &body["return_code"]),
+        ("error.code", &body["error"]["code"]),
+        ("error.name", &body["error"]["name"]),
+        ("error", if oauth { &body["error"] } else { &Value::Null }),
+    ] {
+        if value.is_number() || value.is_string() {
+            write!(detail, " {name}={value}").expect("writing to String");
+        }
     }
-    ensure!(
-        status.is_success(),
-        "broker returned HTTP {}",
-        status.as_u16()
-    );
-    response
-        .json()
-        .await
-        .map_err(|_| anyhow::anyhow!("invalid broker response"))
+    if body["error"]["name"] == "out_of_scope" {
+        detail.push_str(" · API 키에 이 작업의 권한이 없습니다");
+    }
+    // Some callers must return an unknown order outcome. Record the response before
+    // those callers classify it, without logging request headers or response messages.
+    let reason = match status.as_u16() {
+        401 => "인증 거절",
+        403 => "접근 권한 거절",
+        404 => "요청 대상 없음",
+        429 => "요청 횟수 제한",
+        500..=599 => "거래소 서버 오류",
+        _ => "거래소 오류 응답",
+    };
+    log::warn!("{reason} · {detail}");
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::Error::new(FatalBrokerError::Authentication).context(detail)
+    } else {
+        anyhow::anyhow!(detail)
+    }
+}
+
+pub async fn read_broker_error(reply: ApiResponse) -> (Value, anyhow::Error) {
+    let ApiResponse {
+        operation,
+        raw: response,
+    } = reply;
+    let status = response.status();
+    let oauth = response.url().path() == "/oauth2/token";
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    let error = response_error(operation, status, &body, oauth);
+    (body, error)
+}
+
+pub async fn success(reply: ApiResponse) -> Result<Value> {
+    let status = reply.raw.status();
+    if !status.is_success() {
+        return Err(read_broker_error(reply).await.1);
+    }
+    let ApiResponse {
+        operation,
+        raw: response,
+    } = reply;
+    let oauth = response.url().path() == "/oauth2/token";
+    let body: Value = response.json().await.map_err(|error| {
+        let reason = if error.is_timeout() {
+            "응답 본문 수신 시간 초과"
+        } else {
+            "응답 본문을 JSON으로 읽을 수 없음"
+        };
+        let detail = format!("{operation} · HTTP {} · {reason}", status.as_u16());
+        log::warn!("거래소 응답 해석 실패 · {detail}");
+        anyhow::anyhow!(detail)
+    })?;
+    if body
+        .get("error")
+        .is_some_and(|v| v.is_object() || (oauth && v.is_string()))
+    {
+        return Err(response_error(operation, status, &body, oauth));
+    }
+    Ok(body)
 }
 
 pub struct Token {
@@ -80,7 +208,7 @@ impl TokenCache {
         let token = issue().await?;
         ensure!(
             !token.bearer.is_empty() && token.expires > Utc::now(),
-            "invalid broker token"
+            "거래소 접근 토큰이 비어 있거나 유효 시간이 만료됨"
         );
         let bearer = token.bearer.clone();
         *cache = Some(token);
@@ -92,13 +220,13 @@ pub fn string<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
     v[field]
         .as_str()
         .filter(|s| !s.is_empty())
-        .with_context(|| format!("missing broker field {field}"))
+        .with_context(|| format!("거래소 응답 필드 누락 · {field}"))
 }
 pub fn decimal(v: &Value, field: &str) -> Result<BigDecimal> {
     string(v, field)?
         .trim()
         .parse()
-        .with_context(|| format!("invalid broker decimal {field}"))
+        .map_err(|_| anyhow::anyhow!("거래소 응답 숫자 형식 오류 · {field}"))
 }
 /// Accumulate verified cost across lots. One unknown cost invalidates the total.
 pub fn add_lot_cost(cost: &mut Option<BigDecimal>, qty: &BigDecimal, row: &Value, field: &str) {
@@ -114,7 +242,7 @@ pub fn add_lot_cost(cost: &mut Option<BigDecimal>, qty: &BigDecimal, row: &Value
 pub fn rows<'a>(v: &'a Value, field: &str) -> Result<&'a Vec<Value>> {
     v[field]
         .as_array()
-        .with_context(|| format!("missing broker list {field}"))
+        .with_context(|| format!("거래소 응답 목록 누락 · {field}"))
 }
 pub fn domestic(symbol: &str) -> Result<()> {
     ensure!(
@@ -129,11 +257,19 @@ pub fn domestic(symbol: &str) -> Result<()> {
 
 /// Match whole names. Duplicate listings of the same instrument are harmless.
 #[derive(Default)]
-pub struct SymbolNames(HashMap<String, Option<String>>);
+pub struct SymbolNames {
+    by_name: HashMap<String, Option<String>>,
+    by_code: HashMap<String, String>,
+}
 
 impl SymbolNames {
     pub fn insert(&mut self, name: &str, symbol: &str) {
-        self.0
+        if !name.trim().is_empty() && !name.chars().any(char::is_control) {
+            self.by_code
+                .entry(symbol.to_owned())
+                .or_insert_with(|| name.trim().to_owned());
+        }
+        self.by_name
             .entry(name_key(name))
             .and_modify(|entry| {
                 if entry.as_deref() != Some(symbol) {
@@ -144,7 +280,7 @@ impl SymbolNames {
     }
 
     pub fn resolve(&self, input: &str) -> Result<String> {
-        self.0
+        self.by_name
             .get(&name_key(input))
             .context("일치하는 종목이 없습니다. 전체 종목명이나 코드를 확인하세요")?
             .clone()
@@ -152,29 +288,57 @@ impl SymbolNames {
     }
 }
 
-/// A complete domestic listing for a Korean calendar day. Trading terms stay live.
+/// A daily catalog. Display reads never wait on a network request.
 #[derive(Default)]
-pub struct DailyStockNames(Mutex<Option<(chrono::NaiveDate, SymbolNames)>>);
+pub struct DailyStockNames {
+    names: std::sync::RwLock<SymbolNames>,
+    fetched_on: Mutex<Option<chrono::NaiveDate>>,
+}
 
 impl DailyStockNames {
+    pub async fn refresh(&self, load: impl AsyncFnOnce() -> Result<SymbolNames>) -> Result<()> {
+        let mut day = self.fetched_on.lock().await;
+        let today = Utc::now()
+            .with_timezone(&chrono_tz::Asia::Seoul)
+            .date_naive();
+        if *day != Some(today) {
+            let fresh = load().await?;
+            *self.names.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+            *day = Some(today);
+        }
+        Ok(())
+    }
+
     pub async fn resolve(
         &self,
         input: &str,
         load: impl AsyncFnOnce() -> Result<SymbolNames>,
     ) -> Result<String> {
-        let mut cache = self.0.lock().await;
-        let today = Utc::now()
-            .with_timezone(&chrono_tz::Asia::Seoul)
-            .date_naive();
-        if let Some((day, names)) = cache.as_ref()
-            && *day == today
-        {
-            return names.resolve(input);
+        self.refresh(load).await?;
+        self.names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve(input)
+    }
+
+    pub fn display_name(&self, symbol: &str) -> Option<String> {
+        self.names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_code
+            .get(symbol)
+            .cloned()
+    }
+
+    pub fn remember_display_name(&self, symbol: &str, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() && !name.chars().any(char::is_control) {
+            self.names
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .by_code
+                .insert(symbol.to_owned(), name.to_owned());
         }
-        let names = load().await?;
-        let result = names.resolve(input);
-        *cache = Some((today, names));
-        result
     }
 }
 
@@ -263,7 +427,39 @@ pub fn stock_terms(
     })
 }
 
-/// The configured public fingerprint pins an account independently of rotating credentials.
+/// Optional selector until the first authenticated response. Subsequent responses must match.
+#[derive(Default)]
+pub struct AccountPin(std::sync::OnceLock<String>);
+
+impl AccountPin {
+    pub fn new(expected: Option<String>) -> Self {
+        Self(expected.map(std::sync::OnceLock::from).unwrap_or_default())
+    }
+
+    pub async fn load(config: &crate::config::Config) -> Result<Self> {
+        Ok(Self::new(
+            super::postgres::registration::selected_account(config).await?,
+        ))
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
+
+    pub fn key(&self) -> Result<&str> {
+        self.selected().context("account has not been identified")
+    }
+
+    pub fn verify(&self, native: &str) -> Result<&str> {
+        ensure!(!native.trim().is_empty(), "empty broker account identifier");
+        let key = account_key(native);
+        let pinned = self.0.get_or_init(|| key.clone());
+        ensure!(*pinned == key, FatalBrokerError::AccountMismatch);
+        Ok(pinned)
+    }
+}
+
+/// Hash the verified identifier before storing it in the order journal.
 pub fn account_key(native_id: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(native_id.as_bytes()))
@@ -273,11 +469,29 @@ pub fn account_key(native_id: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn errors_keep_unknown_codes_verbatim_and_omit_absent_codes() {
+        let operation = ApiOperation::new("테스트 GET", "accounts", "계좌 조회");
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let body = serde_json::json!({"error":{"code":"001-Future","message":"private request"}});
+        assert_eq!(
+            broker_response_error(operation, status, &body).to_string(),
+            r#"테스트 GET=accounts (계좌 조회) · HTTP 400 error.code="001-Future""#
+        );
+        assert_eq!(
+            broker_response_error(operation, status, &Value::Null).to_string(),
+            "테스트 GET=accounts (계좌 조회) · HTTP 400"
+        );
+    }
+
     #[tokio::test]
     async fn failed_refresh_never_resolves_a_name_from_yesterdays_list() -> Result<()> {
         let mut old = SymbolNames::default();
         old.insert("종목명", "000001");
-        let cache = DailyStockNames(Mutex::new(Some((chrono::NaiveDate::MIN, old))));
+        let cache = DailyStockNames {
+            names: std::sync::RwLock::new(old),
+            fetched_on: Mutex::new(Some(chrono::NaiveDate::MIN)),
+        };
         assert!(
             cache
                 .resolve("종목명", async || bail!("목록 조회 실패"))

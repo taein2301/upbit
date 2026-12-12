@@ -2,16 +2,70 @@ use super::*;
 use crate::mock_http::{Reply, server};
 use serde_json::json;
 use trading_runtime::{
-    application::{OrderPolicy, Runtime},
+    application::{FatalBrokerError, OrderPolicy, Runtime},
     config::Storage,
     domain::Status,
 };
 
 const ORDER: &str = "ce8ebcca-c432-4292-be91-63aecf76851f";
-const POCKET: &str = "ab530d4c-3003-4179-852c-5bbe2e12aa3b";
+const POCKET: &str = "64cbfa7b-87e1-4baa-9042-487bab41d683";
+const ACCESS_KEY: &str = "test-access-key";
 
-fn pocket() -> Reply {
-    Reply::ok("GET /pockets", json!([{"uuid":POCKET,"type":"main"}]))
+#[test]
+fn valuation_includes_reserved_cash_and_coins_at_their_krw_prices() -> Result<()> {
+    let accounts = json!([
+        {"currency":"ETH","balance":"0.5","locked":"0.25"},
+        {"currency":"KRW","balance":"3000.25","locked":"1000"},
+        {"currency":"BTC","balance":"0","locked":"0.125"},
+        {"currency":"OLD","balance":"0","locked":"0"}
+    ]);
+    let balances = SpotBalances::from_accounts(&accounts)?;
+    let tickers = json!([
+        {"market":"KRW-ETH","trade_price":1000.2},
+        {"market":"KRW-BTC","trade_price":8000}
+    ]);
+    assert_eq!(balances.equity(&tickers)?, "5750.4".parse::<BigDecimal>()?);
+    Ok(())
+}
+
+#[test]
+fn valuation_rejects_partial_or_ambiguous_prices() -> Result<()> {
+    let accounts = json!([{"currency":"BTC","balance":"0.5","locked":"0"}]);
+    for tickers in [
+        json!([]),
+        json!([{"market":"KRW-ETH","trade_price":2}]),
+        json!([{"market":"KRW-BTC","trade_price":2},{"market":"KRW-BTC","trade_price":2}]),
+        json!([{"market":"KRW-BTC","trade_price":0}]),
+    ] {
+        assert!(
+            SpotBalances::from_accounts(&accounts)?
+                .equity(&tickers)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn valuation_accepts_empty_and_cash_only_accounts() -> Result<()> {
+    for (accounts, expected) in [
+        (json!([]), 0),
+        (
+            json!([{"currency":"KRW","balance":"123","locked":"7"}]),
+            130,
+        ),
+    ] {
+        let balances = SpotBalances::from_accounts(&accounts)?;
+        assert_eq!(balances.equity(&json!([]))?, expected);
+    }
+    Ok(())
+}
+
+fn authenticated_keys() -> Reply {
+    Reply {
+        contains: &["authorization: Bearer "],
+        ..Reply::ok("GET /api_keys", json!([{"access_key":ACCESS_KEY}]))
+    }
 }
 fn observed(state: &str) -> Value {
     json!({"uuid":ORDER,"identifier":"operator-1","ord_type":"limit","market":"KRW-BTC",
@@ -24,12 +78,100 @@ fn adapter(base: String) -> Result<Upbit> {
         base,
         http: Http::new(StdDuration::ZERO)?,
         credentials: Credentials {
-            access_key: "test".into(),
+            access_key: ACCESS_KEY.into(),
             secret_key: "secret".into(),
         },
-        account: account_key(POCKET),
+        account: AccountPin::new(Some(account_key(ACCESS_KEY))),
+        names: DailyStockNames::default(),
     })
 }
+
+#[tokio::test]
+async fn account_report_prices_all_held_coins_in_one_request() -> Result<()> {
+    let (base, peer) = server(vec![
+        Reply {
+            contains: &["authorization: Bearer "],
+            ..Reply::ok(
+                "GET /accounts",
+                json!([{"currency":"BTC","balance":"0.1","locked":"0"},
+                       {"currency":"ETH","balance":"0","locked":"0.2"},
+                       {"currency":"KRW","balance":"1000","locked":"0"}]),
+            )
+        },
+        Reply::ok(
+            "GET /ticker?markets=KRW-BTC%2CKRW-ETH",
+            json!([{"market":"KRW-BTC","trade_price":20000},{"market":"KRW-ETH","trade_price":5000}]),
+        ),
+    ]);
+    let value = adapter(base)?.valuation().await?;
+    assert_eq!(value.canonical_account, account_key(ACCESS_KEY));
+    assert_eq!(value.currency, "KRW");
+    assert_eq!(value.equity, 4000);
+    peer.join().unwrap();
+    Ok(())
+}
+#[tokio::test]
+async fn account_errors_keep_the_exchange_name_even_on_authentication_failure() -> Result<()> {
+    let failure = Reply {
+        status: 401,
+        ..Reply::ok(
+            "GET /api_keys",
+            json!({"error":{"name":"out_of_scope","message":"private account"}}),
+        )
+    };
+    let (base, peer) = server(vec![failure]);
+    let error = adapter(base)?
+        .account_identity()
+        .await
+        .err()
+        .context("expected authorization error")?;
+    assert!(error.is::<FatalBrokerError>());
+    assert_eq!(
+        error.to_string(),
+        r#"업비트 GET=api_keys (계정 API 키 목록 조회) · HTTP 401 error.name="out_of_scope" · API 키에 이 작업의 권한이 없습니다"#
+    );
+    peer.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_tickers_and_pairs_match_only_listed_won_markets() -> Result<()> {
+    let pairs = json!([
+        {"market":"USDT-ETH","korean_name":"이더리움"},
+        {"market":"BTC-ALT","korean_name":"알트"},
+        {"market":"KRW-ETH","korean_name":"이더리움"},
+        {"market":"KRW-1INCH","korean_name":"1인치네트워크"}
+    ]);
+    let (base, peer) = server(vec![Reply::ok("GET /market/all", pairs)]);
+    let broker = adapter(base)?;
+    for input in [
+        "ETH",
+        "eth",
+        " ETH/krw ",
+        "krw-eth",
+        "이더리움/KRW",
+        "이더리얼/krw",
+    ] {
+        assert_eq!(broker.resolve_symbol(input).await?, "KRW-ETH", "{input}");
+    }
+    assert_eq!(broker.resolve_symbol("1inch").await?, "KRW-1INCH");
+    assert_eq!(broker.symbol_name("eth/krw").as_deref(), Some("이더리움"));
+    for input in [
+        "ALT",
+        "ALT/KRW",
+        "KRW-ALT",
+        "알트",
+        "ETH/USDT",
+        "BTC-ETH",
+        "/KRW",
+        "ETH/KRW/KRW",
+    ] {
+        assert!(broker.resolve_symbol(input).await.is_err(), "{input}");
+    }
+    peer.join().unwrap();
+    Ok(())
+}
+
 #[tokio::test]
 async fn korean_names_and_the_eth_alias_resolve_only_to_listed_krw_pairs() -> Result<()> {
     let pairs = json!([
@@ -49,6 +191,7 @@ async fn korean_names_and_the_eth_alias_resolve_only_to_listed_krw_pairs() -> Re
         let broker = adapter(base)?;
         assert_eq!(broker.resolve_symbol("KRW-ETH").await?, "KRW-ETH");
         assert_eq!(broker.resolve_symbol(input).await.ok().as_deref(), expected);
+        assert_eq!(broker.symbol_label("KRW-ETH"), "KRW-ETH(이더리움)");
         peer.join().unwrap();
     }
     for unavailable in [
@@ -93,10 +236,10 @@ fn tick_uses_subwon_and_whole_won_price_boundaries() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
-async fn mismatched_pocket_is_fatal() -> Result<()> {
-    let (base, peer) = server(vec![pocket()]);
+async fn authenticated_key_must_match_the_registered_journal() -> Result<()> {
+    let (base, peer) = server(vec![authenticated_keys()]);
     let mut broker = adapter(base)?;
-    broker.account = account_key("wrong");
+    broker.account = AccountPin::new(Some(account_key("wrong")));
     assert!(matches!(
         broker
             .account_identity()
@@ -126,7 +269,7 @@ async fn restart_recovers_one_submission_then_tracks_partial_fill_and_cancel() -
     let detail = "GET /order?uuid=ce8ebcca-c432-4292-be91-63aecf76851f";
     let cancel = "DELETE /order?uuid=ce8ebcca-c432-4292-be91-63aecf76851f";
     let (base, peer) = server(vec![
-        pocket(),
+        authenticated_keys(),
         Reply::ok(
             "GET /orders/open?states%5B%5D=wait&states%5B%5D=watch&limit=1",
             json!([]),
@@ -142,7 +285,7 @@ async fn restart_recovers_one_submission_then_tracks_partial_fill_and_cancel() -
         ),
         chance,
         submission,
-        pocket(),
+        authenticated_keys(),
         Reply::ok(
             "GET /order?identifier=operator-1",
             json!({"uuid":ORDER,"identifier":"operator-1"}),
@@ -160,7 +303,7 @@ async fn restart_recovers_one_submission_then_tracks_partial_fill_and_cancel() -
         buy_enabled: true,
         ..Default::default()
     };
-    let account = account_key(POCKET);
+    let account = account_key(ACCESS_KEY);
     let order: OrderIntent = serde_json::from_value(
         json!({"client_order_id":"operator-1","symbol":"KRW-BTC","kind":"LIMIT","side":"BUY","quantity":"0.0001","limit_price":"100000000","currency":"KRW"}),
     )?;
@@ -256,7 +399,7 @@ async fn market_buy_sizes_net_of_fee_and_orders_by_krw_and_sell_by_volume() -> R
     let terms = v.terms(&i, None).await?;
     i.quantity = terms.available_quantity.clone();
     assert_eq!(i.quantity, 10000);
-    assert_eq!(terms.validate(&v.account, &i, Utc::now())?, 10000);
+    assert_eq!(terms.validate(v.account.key()?, &i, Utc::now())?, 10000);
     assert_eq!(v.submit(&i).await?, SubmitOutcome::Accepted(ORDER.into()));
     let exit = OrderIntent {
         client_order_id: "exit".into(),
@@ -290,7 +433,7 @@ fn cash_buy_with_krw_remainder_records_actual_coins_and_turnover() -> Result<()>
 
 #[tokio::test]
 async fn journal_records_cash_commitment_and_terminal_coin_fill_in_separate_units() -> Result<()> {
-    let pocket_id = Uuid::new_v4().to_string();
+    let access_key = Uuid::new_v4().to_string();
     let funds = json!([{"currency":"KRW","balance":"10005","locked":"0"}]);
     let chance = Reply::ok(
         "GET /orders/chance?market=KRW-BTC",
@@ -303,7 +446,7 @@ async fn journal_records_cash_commitment_and_terminal_coin_fill_in_separate_unit
     fill["volume"] = Value::Null;
     fill["remaining_volume"] = Value::Null;
     let (base, peer) = server(vec![
-        Reply::ok("GET /pockets", json!([{"uuid":pocket_id,"type":"main"}])),
+        Reply::ok("GET /api_keys", json!([{"access_key":access_key}])),
         Reply::ok(
             "GET /orders/open?states%5B%5D=wait&states%5B%5D=watch&limit=1",
             json!([]),
@@ -326,7 +469,8 @@ async fn journal_records_cash_commitment_and_terminal_coin_fill_in_separate_unit
         Reply::ok("GET /order?uuid=ce8ebcca-c432-4292-be91-63aecf76851f", fill),
     ]);
     let mut broker = adapter(base)?;
-    broker.account = account_key(&pocket_id);
+    broker.credentials.access_key = access_key.clone();
+    broker.account = AccountPin::default();
     let url = std::env::var("UPBIT_INTEGRATION_DATABASE_URL")?;
     let storage = Storage::new(
         url.clone(),
@@ -334,7 +478,7 @@ async fn journal_records_cash_commitment_and_terminal_coin_fill_in_separate_unit
     )?;
     let mut rt = Runtime::start(
         &storage,
-        &account_key(&pocket_id),
+        &account_key(&access_key),
         &broker,
         OrderPolicy {
             buy_enabled: true,
@@ -381,6 +525,85 @@ async fn exit_uses_verified_krw_cost_and_the_last_execution_timestamp() -> Resul
         let trade = broker.last_trade("KRW-BTC").await?;
         assert_eq!(trade.price, "2.015".parse::<BigDecimal>()?);
         assert_eq!(trade.traded_at.timestamp_millis(), 1700000000123i64);
+        peer.join().unwrap();
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_keys_require_overlapping_locks_even_after_key_issuance() -> Result<()> {
+    let old = account_lock_keys(&json!([{"access_key":"first"}]), "first")?;
+    let new = account_lock_keys(
+        &json!([{"access_key":"second"},{"access_key":"first"}]),
+        "second",
+    )?;
+    assert!(new.contains(&old[0]));
+    assert!(new.contains(&account_key("second")));
+    for response in [
+        json!([]),
+        json!({}),
+        json!([{"access_key":"another"}]),
+        json!([{"access_key":"first"},{}]),
+    ] {
+        assert!(account_lock_keys(&response, "first").is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_pocket_proof_requires_the_authenticated_main_uuid() -> Result<()> {
+    let (base, peer) = server(vec![Reply::ok(
+        "GET /pockets",
+        json!([{"type":"main","uuid":POCKET}]),
+    )]);
+    assert_eq!(
+        adapter(base)?.legacy_pocket_key().await?,
+        account_key(POCKET)
+    );
+    peer.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_or_malformed_key_list_leaves_the_journal_unbound() -> Result<()> {
+    for (status, body) in [
+        (401, json!({"error":{"name":"jwt_verification"}})),
+        (200, json!({})),
+    ] {
+        let (base, peer) = server(vec![Reply {
+            status,
+            ..Reply::ok("GET /api_keys", body)
+        }]);
+        let mut broker = adapter(base)?;
+        broker.account = AccountPin::default();
+        assert!(broker.account_identity().await.is_err());
+        assert!(broker.account.selected().is_none());
+        peer.join().unwrap();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_assets_exclude_locked_won_from_buying_power_and_keep_it_on_ticker_failure()
+-> Result<()> {
+    let accounts = json!([{"currency":"ETH","balance":"2","locked":"0.5"},
+                          {"currency":"KRW","balance":"800","locked":"100"}]);
+    for (prices, total, positions) in [
+        (
+            json!([{"market":"KRW-ETH","trade_price":100}]),
+            Some(1150.into()),
+            Some(250.into()),
+        ),
+        (json!([]), None, None),
+    ] {
+        let (base, peer) = server(vec![
+            Reply::ok("GET /accounts", accounts.clone()),
+            Reply::ok("GET /ticker?markets=KRW-ETH", prices),
+        ]);
+        let assets = adapter(base)?.startup_assets().await?;
+        assert_eq!(assets.total, total);
+        assert_eq!(assets.positions, positions);
+        assert_eq!(assets.buying_power, Some(800.into()));
         peer.join().unwrap();
     }
     Ok(())

@@ -5,4 +5,5 @@ pub use postgres::initialize_schema;
 
 pub mod control;
 pub mod live;
+pub(crate) mod local_api;
 pub mod telegram;

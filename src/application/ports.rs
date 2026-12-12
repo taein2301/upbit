@@ -6,6 +6,7 @@ pub struct Identity {
     environment: String,
     pub account_key: String,
     pub canonical_account: String,
+    pub(crate) upbit_key_hashes: Option<Vec<String>>,
 }
 
 impl Identity {
@@ -20,7 +21,13 @@ impl Identity {
             environment: environment.into(),
             account_key: account_key.into(),
             canonical_account: canonical_account.into(),
+            upbit_key_hashes: None,
         }
+    }
+
+    pub fn with_upbit_key_hashes(mut self, keys: Vec<String>) -> Self {
+        self.upbit_key_hashes = Some(keys);
+        self
     }
 
     pub(crate) fn venue_matches(&self, venue: &str, env: &str) -> bool {
@@ -74,6 +81,18 @@ pub struct AmendmentEvidence {
 /// is definitive. Transport errors leave an intent eligible for lookup.
 #[allow(async_fn_in_trait)]
 pub trait Broker {
+    /// Use only cached metadata here so displaying a log never delays an order.
+    fn symbol_name(&self, _symbol: &str) -> Option<String> {
+        None
+    }
+    fn symbol_label(&self, symbol: &str) -> String {
+        let name = self.symbol_name(symbol);
+        format!("{symbol}({})", name.as_deref().unwrap_or("종목명 미확인"))
+    }
+    async fn refresh_symbol_names(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Resolve an operator's instrument name to the code used in orders and holdings.
     async fn resolve_symbol(&self, input: &str) -> Result<String> {
         Ok(input.to_owned())
@@ -99,6 +118,10 @@ pub trait Broker {
         anyhow::bail!("last trade unavailable")
     }
     async fn account_identity(&self) -> Result<Identity>;
+    /// Optional proof for legacy journals that only recorded a main-pocket UUID hash.
+    async fn legacy_pocket_key(&self) -> Result<String> {
+        anyhow::bail!("adapter cannot verify a legacy pocket")
+    }
     /// Read-only, authenticated broker checks; for amendments include any
     /// quantity reserved by the parent order in the executable allowance.
     async fn terms(
@@ -116,6 +139,21 @@ pub trait Broker {
     }
     async fn valuation(&self) -> Result<super::reports::AccountValuation> {
         anyhow::bail!("account valuation unavailable")
+    }
+    async fn startup_assets(&self) -> Result<super::reports::StartupAssets> {
+        let value =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.valuation()).await??;
+        ensure!(
+            value.currency == "KRW"
+                && !value.source.trim().is_empty()
+                && crate::domain::recent(value.observed_at, chrono::Utc::now()),
+            "계좌 평가 정보 확인 불가"
+        );
+        Ok(super::reports::StartupAssets {
+            canonical_account: value.canonical_account,
+            total: Some(value.equity),
+            ..Default::default()
+        })
     }
     fn report_calendar(&self) -> Option<&dyn super::reports::ReportCalendar> {
         None

@@ -35,10 +35,17 @@ impl<B: Broker> Scheduler<'_, B> {
         let valuation = if budget.is_zero() {
             None
         } else {
-            timeout(budget.min(Duration::from_secs(5)), self.broker.valuation())
-                .await
-                .ok()
-                .and_then(Result::ok)
+            match timeout(budget.min(Duration::from_secs(5)), self.broker.valuation()).await {
+                Ok(Ok(value)) => Some(value),
+                Ok(Err(error)) => {
+                    log::warn!("보고서 평가액 조회 실패 · {error:#}");
+                    None
+                }
+                Err(_) => {
+                    log::warn!("보고서 평가액 조회 시간 초과");
+                    None
+                }
+            }
         };
         let text = claim(
             &mut db,
@@ -108,7 +115,9 @@ pub async fn run_scheduler<B: Broker>(
                         format!("⚠️ 보고 달력 조회 실패 : {error}"),
                     );
                     if results.try_send(notice).is_err() {
-                        log::warn!("report calendar unavailable: {error}");
+                        log::warn!(
+                            "보고 일정 조회 실패 · 알림을 대기열에 넣지 못했습니다 · {error}"
+                        );
                     }
                 }
                 continue;
@@ -126,7 +135,9 @@ pub async fn run_scheduler<B: Broker>(
             match timeout(Duration::from_secs(1), results.send(notice)).await {
                 Ok(Ok(())) => (),
                 Ok(Err(_)) => return Ok(()),
-                Err(_) => eprintln!("WARN report notification queue full"),
+                Err(_) => log::warn!(
+                    "보고서 알림 전송 지연 · 대기열이 1초 동안 가득 차 이번 알림을 건너뜁니다"
+                ),
             }
         }
     }

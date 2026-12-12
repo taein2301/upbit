@@ -233,6 +233,61 @@ fn slot(kind: ReportKind, start: DateTime<Utc>, end: DateTime<Utc>) -> ReportSlo
 }
 
 #[tokio::test]
+async fn first_failed_valuation_still_reports_confirmed_krw_fills() -> Result<()> {
+    let mut test = Database::new().await?;
+    let scope = "upbit:production:account";
+    let at = Utc::now();
+    sqlx::query(
+        "INSERT INTO order_fill_changes(account_key,broker_order_id,side,confirmed_at,
+         prior_filled,cumulative_filled,turnover,turnover_currency,fees,fee_currency)
+         VALUES ($1,'sale','SELL',$2,0,1,10000,'KRW',5,'KRW')",
+    )
+    .bind(scope)
+    .bind(at)
+    .execute(&mut test.db)
+    .await?;
+    let daily = slot(ReportKind::Daily, at - TimeDelta::days(1), at);
+    let message = reports::claim(&mut test.db, scope, ID, &daily, None, at)
+        .await?
+        .unwrap();
+    assert!(
+        message.contains("매수 체결 : 0건 (0 원)\n매도 체결 : 1건 (10,000 원)\n체결 수수료 : 5 원"),
+        "{message}"
+    );
+    assert!(message.contains("평가액 조회 실패"), "{message}");
+    assert!(
+        message.contains("전일 같은 시각의 유효한 평가 기록 없음"),
+        "{message}"
+    );
+    let next = at + TimeDelta::days(1);
+    reports::claim(
+        &mut test.db,
+        scope,
+        ID,
+        &slot(ReportKind::Daily, at, next),
+        Some(&valuation(next, 0, "KRW")),
+        next,
+    )
+    .await?;
+    let after = next + TimeDelta::days(1);
+    let message = reports::claim(
+        &mut test.db,
+        scope,
+        ID,
+        &slot(ReportKind::Daily, next, after),
+        Some(&valuation(after, 10000, "KRW")),
+        after,
+    )
+    .await?
+    .unwrap();
+    assert!(
+        message.contains("평가액 증감 : 10,000 원\n증감률 : 계산불가 (기준 평가액 0 원)"),
+        "{message}"
+    );
+    test.done().await
+}
+
+#[tokio::test]
 async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() -> Result<()> {
     let mut test = Database::new().await?;
     let db = &mut test.db;
@@ -254,7 +309,7 @@ async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() 
     .await?
     .unwrap();
     assert!(first.starts_with(&format!(
-        "📊 일일 계좌 보고 : {}\n전일평가액 : 확인불가\n현재평가액 : 1000 USD\n",
+        "📊 일일 계좌 보고 : {}\n전일평가액 : 확인불가\n현재평가액 : 1,000 USD\n",
         previous.day
     )));
     insert_order(db, "A", "BUY", 3).await?;
@@ -306,7 +361,7 @@ async fn checkpoints_count_orders_once_and_add_only_confirmed_fill_increments() 
         )
         .await?
         .unwrap()
-        .contains("아침평가액 : 1050 USD")
+        .contains("아침평가액 : 1,050 USD")
     );
     let next = morning + TimeDelta::days(1);
     let tomorrow = slot(ReportKind::Daily, morning, next);
@@ -445,7 +500,7 @@ async fn report_intervals_use_broker_notional_and_preserve_missing_fee_or_amount
     .await?
     .unwrap();
     assert!(
-        msg.contains("매수 체결 : 1건 (2600 USD)\n매도 체결 : 1건 (확인불가)"),
+        msg.contains("매수 체결 : 1건 (2,600 USD)\n매도 체결 : 1건 (확인불가)"),
         "{msg}"
     );
     assert!(msg.contains("체결 수수료 : 확인불가"));

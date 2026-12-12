@@ -28,6 +28,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::Subcommand)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlCommand {
+    /// Buy the selected symbol with all available cash, switching positions if necessary.
+    Buy { symbol: String },
+    /// Sell the account's entire managed position at market.
+    Sell,
+    /// Buy BTC without switching out of another asset (Muse).
+    MuseBuyBtc,
+    /// Sell only BTC (Muse).
+    MuseSellBtc,
     /// Show runtime status and account reconciliation results.
     Status,
     /// Read authenticated holdings and open orders for a broker symbol.
@@ -110,6 +118,36 @@ fn check_directory() -> Result<()> {
         "control directory must be owned by this user and private"
     );
     Ok(())
+}
+
+/// The control server already holds the schema lock in this owner-only directory.
+pub(super) fn http_authorization(schema: &str) -> Result<String> {
+    check_directory()?;
+    write_authorization(socket_path(schema)?.with_extension("http-header"))
+}
+
+fn write_authorization(path: PathBuf) -> Result<String> {
+    use std::io::{Read, Write};
+    let mut bytes = [0u8; 40];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let bearer = format!("Bearer {}", hex::encode(&bytes[..32]));
+    let tmp = path.with_extension(format!("{}.tmp", hex::encode(&bytes[32..])));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let publish = || -> Result<()> {
+        writeln!(file, "Authorization: {bearer}")?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        let _ = fs::remove_file(tmp);
+        return Err(error);
+    }
+    Ok(bearer)
 }
 
 fn check_socket(path: &Path) -> Result<fs::Metadata> {
@@ -363,5 +401,22 @@ pub async fn request_with_reason(
     {
         Response::Ok(message) => Ok(message),
         Response::Error(message) => Err(anyhow!(RemoteError(message))),
+    }
+}
+
+#[cfg(test)]
+mod http_credential_tests {
+    use super::*;
+
+    #[test]
+    fn each_listener_gets_a_fresh_owner_only_credential() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("instance.http-header");
+        let first = write_authorization(path.clone())?;
+        let second = write_authorization(path.clone())?;
+        assert!(first != second);
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(path)? == format!("Authorization: {second}\n"));
+        Ok(())
     }
 }

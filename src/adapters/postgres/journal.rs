@@ -84,14 +84,17 @@ impl Journal {
         intent: &OrderIntent,
         original: Option<&str>,
         price_exit: Option<(i64, &str)>,
+        sale_snapshot: Option<&crate::application::reconcile::AccountSnapshot>,
     ) -> Result<Claim> {
         let mut tx = self.db.begin().await?;
         let inserted = sqlx::query("INSERT INTO order_intents
-            (account_key,client_order_id,symbol,side,kind,quantity,limit_price,currency,original_order_id,exit_period,exit_reason)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (account_key,client_order_id) DO NOTHING")
+            (account_key,client_order_id,symbol,side,kind,quantity,limit_price,currency,original_order_id,exit_period,exit_reason,pre_sale_holding,pre_sale_cost,position_opened_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+                (SELECT position_opened_at FROM account_positions WHERE account_key=$1 AND symbol=$3 AND holding=$12 AND block_reason IS NULL)) ON CONFLICT (account_key,client_order_id) DO NOTHING")
             .bind(&self.account).bind(&intent.client_order_id).bind(&intent.symbol).bind(intent.side.as_str())
             .bind(intent.kind.as_str()).bind(&intent.quantity).bind(&intent.limit_price).bind(&intent.currency)
-            .bind(original).bind(price_exit.map(|e|e.0)).bind(price_exit.map(|e|e.1)).execute(&mut *tx).await?.rows_affected();
+            .bind(original).bind(price_exit.map(|e|e.0)).bind(price_exit.map(|e|e.1))
+            .bind(sale_snapshot.map(|s| &s.holding)).bind(sale_snapshot.and_then(|s| s.acquisition_cost.as_ref())).execute(&mut *tx).await?.rows_affected();
         if inserted == 0 {
             tx.rollback().await?;
             return Ok(Claim::Existing(

@@ -26,13 +26,18 @@ enum Commands {
         #[arg(long)]
         symbol: String,
     },
+    /// Print the configured local API port and credential path, without broker credentials.
+    LocalApiConfig {
+        #[command(flatten)]
+        location: Location,
+    },
     /// Validate configuration, recover existing orders and start the service.
     Start {
         #[command(flatten)]
         location: Location,
         #[arg(long)]
         verbose: bool,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, ignore_case = true)]
         log_level: Option<crate::logging::LogLevel>,
     },
     /// Send a manual operation to the service in this working directory.
@@ -72,7 +77,11 @@ pub fn main_with_name(
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{name}: {e}");
+            if log::max_level() == log::LevelFilter::Off {
+                eprintln!("{name}: {e}");
+            } else {
+                crate::logging::critical(format_args!("{name} 실행 실패 · {e}"));
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -97,9 +106,19 @@ async fn run(
             } else {
                 log_level.unwrap_or(config.log_level)
             };
-            level.install_for(name);
-            log::debug!("validated configuration for {}", config.name);
+            config.logging.install(name, &config.name, level)?;
+            log::debug!("서비스 설정 검증 완료 · {}", config.name);
+            crate::logging::critical(format_args!(
+                "서비스 기동 시작 · {} · 버전={}",
+                config.name,
+                crate::application::service::STARTUP_VERSION
+            ));
             start(config).await
+        }
+        Commands::LocalApiConfig { location } => {
+            let (port, schema) = Config::local_api_settings(&location.config)?;
+            println!("{}", serde_json::json!({"port": port, "schema": schema}));
+            Ok(())
         }
         Commands::Ctl {
             location,
@@ -107,10 +126,18 @@ async fn run(
             reason,
         } => {
             let schema = Config::control_schema(&location.config)?;
-            println!(
-                "{}",
-                control::request_with_reason(&schema, &command, reason).await?
-            );
+            let text = control::request_with_reason(&schema, &command, reason).await?;
+            println!("{text}");
+            if matches!(
+                *command,
+                control::ControlCommand::Buy { .. }
+                    | control::ControlCommand::Sell
+                    | control::ControlCommand::MuseBuyBtc
+                    | control::ControlCommand::MuseSellBtc
+            ) {
+                let reply: crate::application::PortfolioReply = serde_json::from_str(&text)?;
+                anyhow::ensure!(reply.succeeded(), "주문 처리 결과를 확인하세요");
+            }
             Ok(())
         }
     }

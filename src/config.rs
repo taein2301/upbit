@@ -13,8 +13,11 @@ pub const INTEGRATION_DATABASE_URL: &str = "UPBIT_INTEGRATION_DATABASE_URL";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    local_api_port: Option<std::num::NonZeroU16>,
     #[serde(default)]
     app: AppSettings,
+    #[serde(default)]
+    logging: crate::logging::LoggingSettings,
     #[serde(default)]
     telegram: TelegramSettings,
     #[serde(default)]
@@ -112,9 +115,22 @@ fn enabled() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
     pub adapter: String,
+    #[serde(default = "live_environment")]
     pub environment: String,
-    pub account_key: String,
+    pub account_key: Option<String>,
     credentials_env: String,
+}
+
+fn live_environment() -> String {
+    "production".to_owned()
+}
+
+impl BrokerConfig {
+    pub fn selected_account(&self) -> Option<&str> {
+        self.account_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty() && *key != "replace-with-registered-account")
+    }
 }
 
 #[derive(Deserialize)]
@@ -132,10 +148,12 @@ impl FileStorage {
 }
 
 pub struct Config {
+    pub local_api_port: Option<std::num::NonZeroU16>,
     path: PathBuf,
     fixed_settings: serde_yaml_ng::Value,
     pub name: String,
     pub log_level: crate::logging::LogLevel,
+    pub logging: crate::logging::LoggingSettings,
     pub telegram: TelegramSettings,
     pub telegram_credentials: Option<(String, i64)>,
     pub report_schedule: ReportSchedule,
@@ -226,15 +244,17 @@ impl Config {
         let (file, contents) = FileConfig::read(path)?;
         ensure!(file.trading.mode == "live", "trading.mode must be live");
         ensure!(
-            [
-                &file.broker.account_key,
-                &file.broker.adapter,
-                &file.broker.environment
-            ]
-            .iter()
-            .all(|s| !s.trim().is_empty()),
+            [&file.broker.adapter, &file.broker.environment]
+                .iter()
+                .all(|s| !s.trim().is_empty()),
             "broker identity settings are required"
         );
+        if file.broker.environment != "production" {
+            ensure!(
+                file.broker.selected_account().is_some(),
+                "broker.account_key is required outside production"
+            );
+        }
         if file.broker.adapter == "fixture" {
             ensure!(
                 cfg!(feature = "fixture-broker"),
@@ -305,8 +325,10 @@ impl Config {
         Ok(Self {
             path: path.to_owned(),
             fixed_settings,
+            local_api_port: file.local_api_port,
             name,
-            log_level: file.app.log_level,
+            log_level: file.logging.level.unwrap_or(file.app.log_level),
+            logging: file.logging,
             telegram: file.telegram,
             telegram_credentials,
             report_schedule: file.reports.schedule()?,
@@ -320,6 +342,13 @@ impl Config {
                 file.trading.limits,
             )?,
         })
+    }
+    pub fn local_api_settings(path: &Path) -> Result<(std::num::NonZeroU16, String)> {
+        let (file, _) = FileConfig::read(path)?;
+        Ok((
+            file.local_api_port.context("local order API is disabled")?,
+            file.storage.schema,
+        ))
     }
     pub fn control_schema(path: &Path) -> Result<String> {
         let (file, _) = FileConfig::read(path)?;

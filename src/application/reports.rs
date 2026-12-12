@@ -8,6 +8,37 @@ use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
 use sqlx::{Connection, PgConnection};
 
+pub(crate) const VALUATION_BASIS: &str = "원화 잔고와 보유 코인 평가액 합계";
+
+/// Independently verified KRW amounts for one authenticated account.
+#[derive(Default)]
+pub struct StartupAssets {
+    pub canonical_account: String,
+    pub total: Option<BigDecimal>,
+    pub positions: Option<BigDecimal>,
+    pub buying_power: Option<BigDecimal>,
+}
+
+/// Keep successful fields on a temporary read failure. Authentication and
+/// account mismatches must still reach the broker session's failure latch.
+pub async fn startup_component<T>(
+    label: &str,
+    read: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
+        Ok(Ok(value)) => Ok(Some(value)),
+        Ok(Err(error)) if error.is::<super::FatalBrokerError>() => Err(error),
+        Ok(Err(error)) => {
+            log::warn!("시작 알림 {label} 조회 실패 · {error:#}");
+            Ok(None)
+        }
+        Err(_) => {
+            log::warn!("시작 알림 {label} 조회 시간 초과 · 5초");
+            Ok(None)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AccountValuation {
     pub canonical_account: String,
@@ -265,11 +296,27 @@ async fn fills(
     .await?)
 }
 
-fn amount(value: Option<&BigDecimal>, currency: Option<&str>) -> String {
-    match (value, currency) {
-        (Some(value), Some(unit)) => format!("{} {unit}", value.normalized()),
-        _ => "확인불가".into(),
+pub(crate) fn amount(value: Option<&BigDecimal>, currency: Option<&str>) -> String {
+    let (Some(value), Some(currency)) = (value, currency) else {
+        return "확인불가".into();
+    };
+    let number = if currency == "KRW" {
+        value.with_scale(0)
+    } else {
+        value.normalized()
     }
+    .to_plain_string();
+    let (integer, fraction) = number.split_at(number.find('.').unwrap_or(number.len()));
+    let sign_len = usize::from(integer.starts_with('-'));
+    let mut grouped = String::new();
+    for (index, digit) in integer.char_indices() {
+        if index > sign_len && (integer.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let unit = if currency == "KRW" { "원" } else { currency };
+    format!("{grouped}{fraction} {unit}")
 }
 
 /// Atomically reserve an at-most-once notification before handing text to the
@@ -298,6 +345,10 @@ pub async fn claim(
             .bind(scope)
             .fetch_optional(&mut *tx)
             .await?;
+    // The live adapter settles in KRW, including before its first successful valuation.
+    let unit = currency
+        .as_deref()
+        .or_else(|| scope.starts_with("upbit:production:").then_some("KRW"));
     let reference = match &slot.kind {
         ReportKind::SessionEnd(name) => ReportKind::SessionStart(name.clone()).storage_key(),
         _ => ReportKind::Daily.storage_key(),
@@ -308,13 +359,13 @@ pub async fn claim(
     )
     .bind(scope)
     .bind(slot.period_start)
-    .bind(currency.as_deref())
+    .bind(unit)
     .bind((slot.kind == ReportKind::Evening).then_some(slot.day))
     .bind(reference)
     .fetch_optional(&mut *tx)
     .await?
     .flatten();
-    let stats = fills(&mut tx, scope, slot, currency.as_deref()).await?;
+    let stats = fills(&mut tx, scope, slot, unit).await?;
     let equity = value.map(|v| &v.equity);
     let delta = equity
         .zip(prior.as_ref())
@@ -330,7 +381,7 @@ pub async fn claim(
     .bind(slot.day)
     .bind(slot.cutoff)
     .bind(slot.period_start)
-    .bind(currency.as_deref())
+    .bind(unit)
     .bind(equity)
     .bind(value.map(|v| v.observed_at))
     .bind(&prior)
@@ -347,9 +398,9 @@ pub async fn claim(
     if row.rows_affected() == 0 || !send {
         return Ok(None);
     }
-    let unit = currency.as_deref();
     let percent = match (delta.as_ref(), prior.as_ref()) {
         (Some(d), Some(p)) if p > 0 => format!("{}%", ((d * 100u8) / p).round(2)),
+        (Some(_), Some(p)) => format!("계산불가 (기준 평가액 {})", amount(Some(p), unit)),
         _ => "확인불가".into(),
     };
     let (title, baseline) = match &slot.kind {
@@ -359,7 +410,7 @@ pub async fn claim(
         ReportKind::SessionEnd(name) => (format!("🏁 {name} 세션 종료"), "기준평가액"),
     };
     let mut message = format!(
-        "{title} : {}\n{baseline} : {}\n현재평가액 : {}\n평가액 증감 : {}\n증감률 : {percent}\n매수 체결 : {}건 ({})\n매도 체결 : {}건 ({})\n체결 수수료 : {}",
+        "{title} : {}\n{baseline} : {}\n현재평가액 : {}\n평가액 증감 : {}\n증감률 : {percent}\n매수 체결 : {}건 ({})\n매도 체결 : {}건 ({})\n체결 수수료 : {}\n평가 기준 : {VALUATION_BASIS}",
         slot.day,
         amount(prior.as_ref(), unit),
         amount(equity, unit),
@@ -373,5 +424,28 @@ pub async fn claim(
     if let Some(reason) = issue {
         message.push_str(&format!("\n⚠️ 평가 상태 : {reason}"));
     }
+    if slot.kind == ReportKind::Daily && prior.is_none() {
+        message.push_str("\n비교 기준 : 전일 같은 시각의 유효한 평가 기록 없음");
+    }
     Ok(Some(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_report_amounts_with_grouped_digits_and_currency() {
+        for (value, currency, expected) in [
+            ("3000000", "KRW", "3,000,000 원"),
+            ("-1234567.8900", "USD", "-1,234,567.89 USD"),
+            ("-123", "KRW", "-123 원"),
+            ("0", "KRW", "0 원"),
+            ("1e-8", "KRW", "0 원"),
+            ("-1234.99", "KRW", "-1,234 원"),
+        ] {
+            let value = value.parse::<BigDecimal>().unwrap();
+            assert_eq!(amount(Some(&value), Some(currency)), expected);
+        }
+    }
 }

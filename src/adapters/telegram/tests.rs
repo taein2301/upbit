@@ -11,13 +11,13 @@ use tokio::{
     task::JoinHandle,
 };
 
-struct MockApi {
+pub(crate) struct MockApi {
     base: String,
-    requests: JoinHandle<Result<Vec<(String, Value)>>>,
+    pub(crate) requests: JoinHandle<Result<Vec<(String, Value)>>>,
 }
 
 impl MockApi {
-    async fn start(responses: Vec<(u16, Value)>) -> Result<Self> {
+    pub(crate) async fn start(responses: Vec<(u16, Value)>) -> Result<Self> {
         let server = TcpListener::bind(("127.0.0.1", 0)).await?;
         let base = format!("http://{}", server.local_addr()?);
         let requests = tokio::spawn(async move {
@@ -60,16 +60,46 @@ impl MockApi {
         Ok(Self { base, requests })
     }
 
-    async fn client(&self, chat: i64) -> Result<Telegram> {
+    pub(crate) async fn client(&self, chat: i64) -> Result<Telegram> {
         Telegram::connect_at(&self.base, "501:mock-token", chat, "ToSs-주식봇").await
     }
 }
 
-fn me() -> (u16, Value) {
+pub(crate) fn me() -> (u16, Value) {
     (
         200,
         json!({"ok":true, "result":{"id":501,"username":"ExampleBot","is_bot":true}}),
     )
+}
+
+#[tokio::test]
+async fn telegram_distinguishes_http_status_from_the_code_in_the_body() -> Result<()> {
+    for (status, body, expected) in [
+        (
+            200,
+            json!({"ok":false,"error_code":502}),
+            "HTTP 200 error_code=502",
+        ),
+        (
+            502,
+            json!({"ok":false,"error_code":451}),
+            "HTTP 502 error_code=451",
+        ),
+        (
+            403,
+            json!({"description":"private error description"}),
+            "HTTP 403",
+        ),
+    ] {
+        let api = MockApi::start(vec![(status, body)]).await?;
+        let error = api.client(7).await.err().context("expected rejection")?;
+        assert_eq!(
+            error.to_string(),
+            format!("텔레그램 getMe (봇 인증 확인) · {expected}")
+        );
+        api.requests.await??;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -84,9 +114,9 @@ async fn polling_retries_gateway_errors_and_limits_repeated_warnings() -> Result
     let updates = telegram.poll(100).await?;
     assert_eq!(updates[0].update_id, 101);
     let now = Instant::now();
-    assert!(!telegram.warn_gateway(now));
-    assert!(telegram.warn_gateway(now + Duration::from_secs(60)));
-    assert!(!telegram.warn_gateway(now + Duration::from_secs(119)));
+    assert!(!telegram.should_warn_gateway(now));
+    assert!(telegram.should_warn_gateway(now + Duration::from_secs(60)));
+    assert!(!telegram.should_warn_gateway(now + Duration::from_secs(119)));
     let requests = api.requests.await??;
     assert_eq!(requests.len(), 3);
     assert!(requests[0].0.ends_with("/getMe"));
@@ -153,7 +183,7 @@ async fn quiet_hours_and_modes_filter_alerts_while_replies_reach_the_configured_
     Ok(())
 }
 
-fn message(update: i64, message: i64, chat: i64, sender: i64, text: &str) -> Value {
+pub(crate) fn message(update: i64, message: i64, chat: i64, sender: i64, text: &str) -> Value {
     json!({"update_id":update, "message":{"message_id":message, "date":1_700_000_000,
            "chat":{"id":chat,"type":if chat > 0 {"private"} else {"group"}},
            "from":{"id":sender,"is_bot":false},"text":text}})

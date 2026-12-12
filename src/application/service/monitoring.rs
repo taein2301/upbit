@@ -1,4 +1,7 @@
-use super::{CommandOutput, notifications::Notifications};
+use super::{
+    CommandOutput,
+    notifications::{Notifications, order_status},
+};
 use crate::{
     adapters::telegram::NotificationKind as N,
     application::{Broker, Runtime, SubmitOutcome, price_exit::ExitPosition, reconcile},
@@ -29,6 +32,28 @@ pub(super) struct Monitor {
     retry_after: BTreeMap<String, Instant>,
 }
 
+fn reconciliation_reason(value: &str) -> &str {
+    match value {
+        "account snapshot unavailable" => "계좌 잔고와 미체결 주문 조회 결과를 확인할 수 없습니다",
+        "invalid, stale or unauthenticated account snapshot" => {
+            "계좌 조회 결과의 계좌·종목·시각 또는 주문 정보가 유효하지 않습니다"
+        }
+        "conflicting or out-of-order account snapshot" => {
+            "계좌 조회 결과가 이전 기록과 충돌하거나 더 오래되었습니다"
+        }
+        "order acceptance is unresolved" => "거래소 주문 접수 여부가 아직 확인되지 않았습니다",
+        "broker and journal open orders differ" => "거래소 미체결 주문과 주문 원장이 다릅니다",
+        "account changed since whole-account inventory" => {
+            "전체 잔고 조회 후 종목 보유 수량이 바뀌었습니다"
+        }
+        "zero position requires independent confirmation" => {
+            "보유 수량이 0인지 별도 조회로 확인해야 합니다"
+        }
+        "broker and journal holdings differ" => "거래소 보유 수량과 주문 원장 수량이 다릅니다",
+        other => other,
+    }
+}
+
 impl Monitor {
     pub async fn reconcile<B: Broker>(
         &mut self,
@@ -55,8 +80,8 @@ impl Monitor {
                     inventory = Some(positions);
                 }
                 Err(error) => {
+                    log::warn!("계좌 보유 종목 조회 실패: {error:#}");
                     rt.broker.check()?;
-                    log::warn!("계좌 보유 종목 조회 실패: {error}");
                 }
             }
         }
@@ -97,6 +122,8 @@ impl Monitor {
             if result.blocked {
                 let reason = result.reason.unwrap_or_else(|| "확인불가".into());
                 if !previous.iter().any(|(s, r)| s == symbol && r == &reason) {
+                    let reason = reconciliation_reason(&reason);
+                    let symbol = rt.broker.symbol_label(symbol);
                     if let Some(n) = notices {
                         n.notify(
                             config,
@@ -104,7 +131,7 @@ impl Monitor {
                             &format!("⛔ 계좌 대조 차단 : {symbol} · 사유 : {reason}"),
                         );
                     } else {
-                        eprintln!("WARN 계좌 대조 차단 {symbol}: {reason}");
+                        log::warn!("계좌 대조 차단 {symbol}: {reason}");
                     }
                 }
                 blocked.push(symbol.clone());
@@ -158,6 +185,7 @@ impl Monitor {
                 } else {
                     (N::QuoteResumed, "📡 시세 수신 재개")
                 };
+                let symbol = rt.broker.symbol_label(symbol);
                 notices.notify(config, kind, &format!("{label} : {symbol}"));
             }
         }
@@ -185,7 +213,8 @@ impl Monitor {
             .iter()
             .map(|(s, f)| {
                 format!(
-                    "{s} {} {}",
+                    "{} {} {}",
+                    rt.broker.symbol_label(s),
                     f.last_quote
                         .map(|t| t.to_rfc3339())
                         .unwrap_or_else(|| "수신 전".into()),
@@ -196,7 +225,13 @@ impl Monitor {
             .join(", ");
         let blocked = blocked
             .into_iter()
-            .map(|(s, r)| format!("{s} ({r})"))
+            .map(|(s, r)| {
+                format!(
+                    "{} ({})",
+                    rt.broker.symbol_label(&s),
+                    reconciliation_reason(&r)
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let last = last.as_deref().unwrap_or("없음");
@@ -271,27 +306,25 @@ impl Monitor {
                 }
                 self.retry_after.remove(&id);
                 let after = Self::progress(rt, &id).await?;
-                if after != before {
-                    let (kind, label) = match after.0.as_str() {
-                        "partially_filled" => (N::PartialFill, "⏳ 부분 체결"),
-                        "filled" => (N::Filled, "✅ 전량 체결"),
-                        _ => (N::OrderTracking, "📋 주문 추적"),
-                    };
-                    notices.notify(
-                        config,
-                        kind,
-                        &format!(
-                            "{label} : {id} · 주문 상태 : {} · 누적 체결 : {}",
-                            after.0,
-                            after
-                                .1
-                                .map(|q| q.to_string())
-                                .unwrap_or_else(|| "확인불가".into())
-                        ),
+                let new_fill = after.1.as_ref().is_some_and(|qty| {
+                    *qty > 0 && before.1.as_ref().is_none_or(|prior| qty > prior)
+                });
+                if after != before
+                    && !new_fill
+                    && !matches!(after.0.as_str(), "partially_filled" | "filled")
+                {
+                    log::info!(
+                        "📋 주문 추적 : {id} · 주문 상태 : {} · 누적 체결 : {}",
+                        order_status(&after.0),
+                        after
+                            .1
+                            .map(|q| q.to_string())
+                            .unwrap_or_else(|| "확인불가".into())
                     );
                 }
             }
         }
+        super::fill_notifications::publish(rt, config, notices).await?;
         if self
             .last_reconciliation
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
@@ -305,36 +338,29 @@ impl Monitor {
         if !replaying && let Some(position) = &self.exit_position {
             match rt.price_exit(position, &config.strategy).await {
                 Ok(Some((reason, result))) => {
-                    let (kind, detail) = match result {
-                        SubmitOutcome::Accepted(id) => {
-                            (N::OrderTracking, format!("주문 접수 : {id}"))
-                        }
-                        SubmitOutcome::Unknown => {
-                            (N::OrderUnknown, "⚠️ 주문 접수 : 미확정".to_owned())
-                        }
-                        SubmitOutcome::Rejected(r) => {
-                            (N::OrderRejected, format!("❌ 거래소 거절 : {r}"))
-                        }
-                        SubmitOutcome::Blocked(r) => {
-                            (N::OrderRejected, format!("⛔ 주문 차단 : {r}"))
-                        }
+                    let kind = match result {
+                        SubmitOutcome::Accepted(_) => N::OrderTracking,
+                        SubmitOutcome::Unknown => N::OrderUnknown,
+                        SubmitOutcome::Rejected(_) | SubmitOutcome::Blocked(_) => N::OrderRejected,
                     };
-                    let icon = if reason == "손절" { "📉" } else { "📈" };
-                    notices.notify(
-                        config,
-                        kind,
-                        &format!(
-                            "{icon} {reason} 시장가 전량 매도 : {} · {detail}",
-                            position.symbol
-                        ),
+                    let name = rt.broker.symbol_name(&position.symbol);
+                    let display = name.as_deref().unwrap_or(&position.symbol);
+                    let reply = crate::application::PortfolioReply::order(
+                        &format!("🔵 {reason} 매도"),
+                        display,
+                        result,
                     );
+                    notices.notify(config, kind, &reply.message);
                     self.exit_position = None;
                     self.exit_error = None;
                 }
                 Ok(None) => self.exit_error = None,
                 Err(error) => {
                     rt.check_lock().await?;
-                    let message = format!("{} 자동 매도 확인 보류 · {error}", position.symbol);
+                    let message = format!(
+                        "{} 자동 매도 확인 보류 · {error}",
+                        rt.broker.symbol_label(&position.symbol)
+                    );
                     if self.exit_error.as_ref() != Some(&message) {
                         log::warn!("{message}");
                         self.exit_error = Some(message);

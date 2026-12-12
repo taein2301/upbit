@@ -1,5 +1,14 @@
+local_api_port: 18773
 app:
   name: upbit
+
+# 실행 로그의 최소 레벨, 출력 형식, 파일 교체 시각입니다.
+logging:
+  level: DEBUG  # TRACE, DEBUG, INFO, WARN, ERROR, CRITICAL
+  format: '[{time:HH:mm:ss}][{level}] {message}'  # 예: [09:00:00][INFO] 서비스 시작
+  rotation: "00:00"  # 매일 이 시각 이후 첫 로그에서 파일을 교체합니다(로컬 HH:MM).
+  retention: "5 days"  # 보관일수가 지난 회전 로그를 정리합니다.
+
 trading:
   mode: live
   buy_enabled: true
@@ -9,17 +18,15 @@ strategy:
   take_profit_pct: 1
 broker:
   adapter: upbit
-  environment: production
-  account_key: replace-with-registered-account
-  credentials_env: UPBIT_PROD_CREDENTIALS
+  credentials_env: UPBIT_CREDENTIALS
 storage:
   dsn_env: UPBIT_DATABASE_URL
-  schema: upbit_prod
+  schema: upbit
 telegram:
-  enabled: false
+  enabled: true
   mode: full
-  token_env: UPBIT_PROD_TELEGRAM_TOKEN
-  chat_id_env: UPBIT_PROD_TELEGRAM_CHAT_ID
+  token_env: UPBIT_TELEGRAM_TOKEN
+  chat_id_env: UPBIT_TELEGRAM_CHAT_ID
 reports:
   timezone: Asia/Seoul
   daily: "08:40"

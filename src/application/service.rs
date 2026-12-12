@@ -1,5 +1,6 @@
 //! Entry point shared by exchange clones and the opt-in recorded broker.
 mod commands;
+mod fill_notifications;
 mod monitoring;
 mod notifications;
 
@@ -7,7 +8,7 @@ use super::{Broker, Runtime, SubmitOutcome, operator::OperatorStore};
 use crate::{
     adapters::{
         control::ControlServer,
-        telegram::{NotificationKind as N, Telegram},
+        telegram::{NotificationKind as N, Telegram, TelegramUpdate},
     },
     config::Config,
     domain::OrderIntent,
@@ -28,7 +29,7 @@ enum CommandOutput {
     Telegram,
 }
 
-pub const STARTUP_VERSION: &str = "V26120723";
+pub const STARTUP_VERSION: &str = "V26121207";
 
 /// Register an authenticated broker in the clone's bootstrap and call this
 /// function to run operator commands and configured spot price exits.
@@ -60,12 +61,12 @@ impl Replay {
         *self = match self {
             Self::Submit => match rt.submit(request).await? {
                 SubmitOutcome::Unknown => {
-                    eprintln!("fixture submission unresolved; restart to replay broker lookup");
+                    log::warn!("모의 주문 접수 미확정 · 재시작 시 주문 조회를 다시 실행합니다");
                     Self::Done
                 }
                 SubmitOutcome::Accepted(id) => Self::Observe(id),
                 SubmitOutcome::Blocked(reason) => {
-                    eprintln!("fixture order blocked: {reason}");
+                    log::warn!("모의 주문 차단 · 사유={reason}");
                     Self::Done
                 }
                 SubmitOutcome::Rejected(_) => bail!("recorded order was rejected"),
@@ -79,7 +80,7 @@ impl Replay {
                 Self::Confirm
             }
             Self::Confirm if rt.track_open().await? == 0 => {
-                eprintln!("fixture recovery complete");
+                log::info!("모의 주문 복구 완료");
                 Self::Done
             }
             Self::Confirm => Self::Confirm,
@@ -87,6 +88,49 @@ impl Replay {
         };
         Ok(())
     }
+}
+
+async fn handle_telegram_update<B: Broker>(
+    update: &TelegramUpdate,
+    store: &mut OperatorStore,
+    rt: &mut Runtime<'_, B>,
+    monitor: &mut Monitor,
+    config: &mut Config,
+    notices: &Notifications,
+) -> Result<()> {
+    let Some(request) = store.accept(update, chrono::Utc::now()).await? else {
+        return Ok(());
+    };
+    if let Some(message) = &update.message
+        && let Some(text) = &message.text
+    {
+        use super::operator::OperatorCommand;
+        let name = match &request.command {
+            OperatorCommand::ManualBuy { symbol, .. } | OperatorCommand::EmergencySell(symbol) => {
+                rt.broker.symbol_name(symbol)
+            }
+            _ => None,
+        };
+        let suffix = name.map(|name| format!("({name})")).unwrap_or_default();
+        log::info!(
+            "텔레그램 수신 · 업데이트={} · 메시지={} · {}{suffix}",
+            update.update_id,
+            message.message_id,
+            text.trim()
+        );
+    }
+    let answer = telegram_command(&request, rt, monitor, config, notices)
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!(
+                "텔레그램 명령 처리 실패 · 업데이트={} · {e:#}",
+                update.update_id
+            );
+            format!("❌ 요청 처리 실패 : {e}")
+        });
+    store.finish(&request, &answer).await?;
+    notices.reply(answer);
+    Ok(())
 }
 
 async fn serve<B: Broker>(
@@ -123,11 +167,18 @@ async fn serve<B: Broker>(
             ),
             None => None,
         };
+        let startup_notice =
+            notifications::startup_message(&config.telegram, rt.broker.startup_assets()).await;
         rt.check_lock().await?;
-        Ok::<_, anyhow::Error>((rt, monitor, socket, telegram, store))
+        let api = crate::adapters::local_api::LocalApi::bind(
+            config.local_api_port,
+            config.storage.schema(),
+        )
+        .await?;
+        Ok::<_, anyhow::Error>((rt, monitor, socket, api, telegram, store, startup_notice))
     };
-    let (mut rt, mut monitor, mut socket, telegram, mut store) = tokio::select! { biased;
-        _=&mut stop=>{eprintln!("CRITICAL {} shutting down", config.name); return Ok(());},
+    let (mut rt, mut monitor, mut socket, api, telegram, mut store, startup_notice) = tokio::select! { biased;
+        _=&mut stop=>{crate::logging::critical(format_args!("서비스 종료 중 · {} shutting down", config.name)); return Ok(());},
         result=startup=>result?,
     };
     let mut poller = match (&telegram, &mut store) {
@@ -135,12 +186,11 @@ async fn serve<B: Broker>(
         _ => Poller::disabled(),
     };
     let notices = Notifications::start(telegram);
-    eprintln!("CRITICAL {} {STARTUP_VERSION} ready", config.name);
-    notices.notify(
-        &config,
-        N::Startup,
-        &format!("🟢 서비스 시작 : {STARTUP_VERSION}"),
-    );
+    crate::logging::critical(format_args!(
+        "서비스 기동 완료 · {} {STARTUP_VERSION} ready",
+        config.name
+    ));
+    notices.notify(&config, N::Startup, &startup_notice);
     let mut replay = Replay::Submit;
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -160,6 +210,16 @@ async fn serve<B: Broker>(
     let schedule = config.report_schedule.clone();
     let quiet = config.telegram.quiet_hours.clone();
     let reporting_broker = rt.broker.clone();
+    let refresh_names = async {
+        loop {
+            if let Err(error) = reporting_broker.refresh_symbol_names().await {
+                reporting_broker.check()?;
+                log::warn!("종목명 목록 갱신 실패 · {error:#}");
+            }
+            // A successful catalog is reused for the rest of the Korean calendar day.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    };
     let scheduler = super::reports::run_scheduler(
         &storage,
         &scope,
@@ -233,20 +293,16 @@ async fn serve<B: Broker>(
                     }
                     Event::Telegram(frame) => {
                         let store = store.as_mut().context("missing operator store")?;
-                        if let Some(update) = frame.update
-                            && let Some(request) = store.accept(&update, chrono::Utc::now()).await?
-                        {
-                            let answer = telegram_command(
-                                &request,
+                        if let Some(update) = frame.update {
+                            handle_telegram_update(
+                                &update,
+                                store,
                                 &mut rt,
                                 &mut monitor,
                                 &mut config,
                                 &notices,
                             )
-                            .await
-                            .unwrap_or_else(|e| format!("❌ 요청 처리 실패 : {e}"));
-                            store.finish(&request, &answer).await?;
-                            notices.reply(answer);
+                            .await?;
                         }
                         let _ = frame.ack.send(store.offset().await?);
                     }
@@ -269,11 +325,16 @@ async fn serve<B: Broker>(
     };
     let result: Result<()> = tokio::select! {
         result=owner=>result,
+        result=refresh_names=>result,
+        result=api.serve()=>result,
         result=scheduler=>result.and(Err(anyhow::anyhow!("report scheduler exited"))),
         _=forward=>Err(anyhow::anyhow!("report notification channel closed")),
     };
     poller.stop();
-    eprintln!("CRITICAL {} shutting down", config.name);
+    crate::logging::critical(format_args!(
+        "서비스 종료 중 · {} shutting down",
+        config.name
+    ));
     if let Err(error) = &result {
         let message = match error.downcast_ref::<super::FatalBrokerError>() {
             Some(fatal) => format!("🚨 브로커 호출 중단 : {fatal}"),
@@ -286,3 +347,6 @@ async fn serve<B: Broker>(
     notices.drain().await;
     result.and(closed)
 }
+
+#[cfg(test)]
+mod telegram_tests;

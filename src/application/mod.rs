@@ -3,6 +3,7 @@ pub use broker_session::FatalBrokerError;
 mod execution;
 mod policy;
 mod portfolio;
+pub(crate) use portfolio::{PortfolioReply, PortfolioStatus};
 mod ports;
 mod price_exit;
 pub use execution::Runtime;

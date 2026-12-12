@@ -14,6 +14,13 @@ pub enum Side {
 }
 
 impl Side {
+    pub(crate) fn telegram_label(self) -> &'static str {
+        match self {
+            Self::Buy => "🔴 매수",
+            Self::Sell => "🔵 매도",
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Buy => "BUY",

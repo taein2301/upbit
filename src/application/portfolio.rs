@@ -1,10 +1,68 @@
 //! Owner-directed, whole-account spot trades. The order journal owns each leg.
-use super::{Broker, Runtime, SubmitOutcome};
+use super::{Broker, Runtime, SubmitOutcome, execution::SaleScope};
 use crate::domain::{Kind, OrderIntent, Side, recent};
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PortfolioStatus {
+    Accepted,
+    Rejected,
+    Blocked,
+    Unknown,
+    Pending,
+    Unchanged,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct PortfolioReply {
+    pub(crate) status: PortfolioStatus,
+    pub(super) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    order_id: Option<String>,
+}
+
+impl PortfolioReply {
+    pub(crate) fn succeeded(&self) -> bool {
+        matches!(
+            self.status,
+            PortfolioStatus::Accepted | PortfolioStatus::Pending | PortfolioStatus::Unchanged
+        )
+    }
+
+    pub(super) fn control_reply(&self) -> Result<(String, bool)> {
+        Ok((serde_json::to_string(self)?, self.succeeded()))
+    }
+
+    pub(super) fn order(action: &str, symbol: &str, outcome: SubmitOutcome) -> Self {
+        let message = match &outcome {
+            SubmitOutcome::Accepted(_) => format!("{action} 접수 · {symbol}"),
+            _ => format!("{action} · {symbol} · {}", describe(&outcome)),
+        };
+        let (status, order_id) = match outcome {
+            SubmitOutcome::Accepted(id) => (PortfolioStatus::Accepted, Some(id)),
+            SubmitOutcome::Rejected(_) => (PortfolioStatus::Rejected, None),
+            SubmitOutcome::Blocked(_) => (PortfolioStatus::Blocked, None),
+            SubmitOutcome::Unknown => (PortfolioStatus::Unknown, None),
+        };
+        Self {
+            status,
+            message,
+            order_id,
+        }
+    }
+
+    pub(super) fn no_order(status: PortfolioStatus, message: String) -> Self {
+        Self {
+            status,
+            message,
+            order_id: None,
+        }
+    }
+}
 
 impl<B: Broker> Runtime<'_, B> {
     async fn available_inventory(&mut self) -> Result<BTreeMap<String, BigDecimal>> {
@@ -115,7 +173,8 @@ impl<B: Broker> Runtime<'_, B> {
         let terms = self.terms(&intent, None).await?;
         intent.quantity = terms.available_quantity.clone();
         ensure!(intent.quantity > 0, "주문 가능 현금이 부족합니다");
-        self.dispatch(&intent, None, sent_at, false, None).await
+        self.dispatch(&intent, None, sent_at, SaleScope::Standard, None)
+            .await
     }
 
     pub(super) async fn clear_switch(&mut self) -> Result<()> {
@@ -131,9 +190,15 @@ impl<B: Broker> Runtime<'_, B> {
         id: &str,
         target: &str,
         sent_at: DateTime<Utc>,
-    ) -> Result<String> {
+        allow_switch: bool,
+    ) -> Result<PortfolioReply> {
         ensure!(recent(sent_at, Utc::now()), "종목 메시지가 만료됐습니다");
         let target = self.broker.resolve_symbol(target).await?;
+        ensure!(allow_switch || target == "KRW-BTC", "Muse 종목 식별 실패");
+        let target_label = self
+            .broker
+            .symbol_name(&target)
+            .unwrap_or_else(|| target.clone());
         let buy = self.spot_intent(&format!("{id}b"), &target, Side::Buy)?;
         self.check_buy(&buy).await?;
         let held = self.available_inventory().await?;
@@ -142,14 +207,26 @@ impl<B: Broker> Runtime<'_, B> {
             "계좌에 여러 종목이 있어 교체를 중단했습니다"
         );
         let Some((source, qty)) = held.first_key_value() else {
-            return Ok(format!(
-                "🛒 시장가 매수 : {target} · {}",
-                describe(self.buy_cash(buy, Some(sent_at)).await?)
+            return Ok(PortfolioReply::order(
+                "🔴 매수",
+                &target_label,
+                self.buy_cash(buy, Some(sent_at)).await?,
             ));
         };
+        let source_label = self
+            .broker
+            .symbol_name(source)
+            .unwrap_or_else(|| source.clone());
         if source == &target {
-            return Ok(format!("📌 이미 보유 중인 종목 : {target}"));
+            return Ok(PortfolioReply::no_order(
+                PortfolioStatus::Unchanged,
+                format!("📌 이미 보유 중인 종목 : {target_label}"),
+            ));
         }
+        ensure!(
+            allow_switch,
+            "다른 보유 종목의 교체 매도는 허용하지 않습니다"
+        );
         // Validate the destination even when sale proceeds are needed to buy one unit.
         let terms = self.terms(&buy, None).await?;
         terms
@@ -161,18 +238,23 @@ impl<B: Broker> Runtime<'_, B> {
             .bind(&self.journal.account).bind(id).bind(source).bind(&target).bind(sent_at)
             .execute(&mut self.journal.db).await.context("교체 요청이 이미 진행 중입니다")?;
         let result = self
-            .dispatch(&sell, None, Some(sent_at), true, None)
+            .dispatch(&sell, None, Some(sent_at), SaleScope::SinglePosition, None)
             .await?;
         if !matches!(result, SubmitOutcome::Accepted(_) | SubmitOutcome::Unknown) {
             self.clear_switch().await?;
         }
-        Ok(format!(
-            "🔄 교체 대상 : {target} · 전량 매도 : {source} · {}",
-            describe(result)
+        Ok(PortfolioReply::order(
+            "🔵 교체 매도",
+            &format!("{source_label} → {target_label}"),
+            result,
         ))
     }
 
-    pub(super) async fn liquidate(&mut self, id: &str, only: Option<&str>) -> Result<String> {
+    pub(super) async fn liquidate(
+        &mut self,
+        id: &str,
+        only: Option<&str>,
+    ) -> Result<PortfolioReply> {
         ensure!(
             self.broker.portfolio_buy_kind().is_some(),
             "계좌 전체 매도를 지원하지 않습니다"
@@ -181,6 +263,10 @@ impl<B: Broker> Runtime<'_, B> {
             Some(input) => Some(self.broker.resolve_symbol(input).await?),
             None => None,
         };
+        ensure!(
+            only != Some("KRW-BTC") || resolved.as_deref() == only,
+            "BTC 종목 식별 실패"
+        );
         let only = resolved.as_deref();
         let open:Vec<(String,String,String)>=sqlx::query_as("SELECT o.broker_order_id,i.symbol,i.kind FROM orders o JOIN order_intents i USING(account_key,client_order_id)
             WHERE o.account_key=$1 AND o.status IN ('accepted','open','partially_filled')")
@@ -194,8 +280,15 @@ impl<B: Broker> Runtime<'_, B> {
             self.clear_switch().await?;
             sqlx::query("INSERT INTO pending_liquidations(account_key,request_id,watched_order) VALUES($1,$2,$3) ON CONFLICT(account_key) DO NOTHING")
                 .bind(&self.journal.account).bind(id).bind(order).execute(&mut self.journal.db).await?;
-            return Ok(format!(
-                "⏳ 긴급 매도 대기 : {symbol} · 교체 매수를 해제했습니다. 시장가 주문 결과를 확인한 뒤 남은 보유분을 청산합니다"
+            let symbol_label = self
+                .broker
+                .symbol_name(symbol)
+                .unwrap_or_else(|| symbol.clone());
+            return Ok(PortfolioReply::no_order(
+                PortfolioStatus::Pending,
+                format!(
+                    "⏳ 긴급 매도 대기 : {symbol_label} · 교체 매수를 해제했습니다. 시장가 주문 결과를 확인한 뒤 남은 보유분을 청산합니다"
+                ),
             ));
         }
         let held = self.available_inventory().await?;
@@ -207,12 +300,15 @@ impl<B: Broker> Runtime<'_, B> {
         id: &str,
         only: Option<&str>,
         held: &BTreeMap<String, BigDecimal>,
-    ) -> Result<String> {
+    ) -> Result<PortfolioReply> {
         let Some((symbol, qty)) = held.first_key_value() else {
             if only.is_none() {
                 self.clear_switch().await?;
             }
-            return Ok("📭 보유 종목 : 없음".into());
+            return Ok(PortfolioReply::no_order(
+                PortfolioStatus::Unchanged,
+                "📭 보유 종목 : 없음".into(),
+            ));
         };
         ensure!(held.len() == 1, "여러 종목이 있어 전량 매도를 중단했습니다");
         ensure!(
@@ -222,9 +318,15 @@ impl<B: Broker> Runtime<'_, B> {
         self.clear_switch().await?;
         let mut sell = self.spot_intent(&format!("{id}s"), symbol, Side::Sell)?;
         sell.quantity = qty.clone();
-        Ok(format!(
-            "🚨 긴급 전량 매도 : {symbol} · {}",
-            describe(self.dispatch(&sell, None, None, true, None).await?)
+        let symbol_label = self
+            .broker
+            .symbol_name(symbol)
+            .unwrap_or_else(|| symbol.clone());
+        Ok(PortfolioReply::order(
+            "🔵 매도",
+            &symbol_label,
+            self.dispatch(&sell, None, None, SaleScope::SinglePosition, None)
+                .await?,
         ))
     }
 
@@ -255,7 +357,7 @@ impl<B: Broker> Runtime<'_, B> {
             if side == "BUY" && filled.is_some_and(|n| n > 0) && !held.contains_key(&symbol) {
                 return Ok(None);
             }
-            self.sell_holding(&id, Some(&symbol), &held).await?
+            self.sell_holding(&id, Some(&symbol), &held).await?.message
         };
         self.clear_liquidation().await?;
         Ok(Some(message))
@@ -300,10 +402,16 @@ impl<B: Broker> Runtime<'_, B> {
                         return Ok(None);
                     }
                     if held.is_empty() {
-                        format!(
-                            "🛒 교체 매수 : {target} · {}",
-                            describe(self.buy_cash(buy, None).await?)
+                        let target_label = self
+                            .broker
+                            .symbol_name(&target)
+                            .unwrap_or_else(|| target.clone());
+                        PortfolioReply::order(
+                            "🔴 교체 매수",
+                            &target_label,
+                            self.buy_cash(buy, None).await?,
                         )
+                        .message
                     } else {
                         "⛔ 교체 중단 : 매도 후 다른 보유 종목이 발견됐습니다".into()
                     }
@@ -316,7 +424,7 @@ impl<B: Broker> Runtime<'_, B> {
     }
 }
 
-fn describe(outcome: SubmitOutcome) -> String {
+fn describe(outcome: &SubmitOutcome) -> String {
     match outcome {
         SubmitOutcome::Accepted(id) => format!("주문 접수 : {id}"),
         SubmitOutcome::Unknown => "⚠️ 접수 미확정 : 계좌의 추가 주문을 중단합니다".into(),
@@ -366,6 +474,14 @@ pub(super) mod tests {
         }
     }
     impl Broker for Venue {
+        fn symbol_name(&self, symbol: &str) -> Option<String> {
+            match symbol {
+                "OLD" => Some("기존 종목".into()),
+                "NEW" => Some("새 종목".into()),
+                _ => None,
+            }
+        }
+
         async fn resolve_symbol(&self, input: &str) -> Result<String> {
             match input {
                 "기존 종목" => Ok("OLD".into()),
@@ -500,6 +616,29 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn market_receipt_distinguishes_acceptance_from_unconfirmed_or_blocked_orders() -> Result<()> {
+        for (outcome, status, success) in [
+            (SubmitOutcome::Accepted("test-1".into()), "accepted", true),
+            (SubmitOutcome::Unknown, "unknown", false),
+            (SubmitOutcome::Blocked("중단".into()), "blocked", false),
+            (SubmitOutcome::Rejected("거절".into()), "rejected", false),
+        ] {
+            let reply = PortfolioReply::order("🔴 매수", "테스트", outcome);
+            let (json, succeeded) = reply.control_reply()?;
+            let data: serde_json::Value = serde_json::from_str(&json)?;
+            assert_eq!(data["status"], status);
+            assert_eq!(succeeded, success);
+            if success {
+                assert_eq!(data["order_id"], "test-1");
+                assert_eq!(reply.message, "🔴 매수 접수 · 테스트");
+            } else {
+                assert!(data.get("order_id").is_none());
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn unverified_destination_preserves_existing_position() -> Result<()> {
         let storage = Storage::new(
@@ -523,12 +662,19 @@ pub(super) mod tests {
         .await?;
         for target in ["UNKNOWN", "HALTED", "MISMATCH", "없는 이름"] {
             assert!(
-                rt.select_position("switch", target, Utc::now())
+                rt.select_position("switch", target, Utc::now(), true)
                     .await
                     .is_err()
             );
             assert!(rt.advance_switch().await?.is_none());
         }
+        assert!(
+            rt.select_position("muse-buy", "KRW-BTC", Utc::now(), false)
+                .await
+                .is_err()
+        );
+        assert!(rt.liquidate("muse-sell", Some("KRW-BTC")).await.is_err());
+        assert!(rt.advance_switch().await?.is_none());
         assert!(venue.sent.lock().unwrap().is_empty());
         rt.shutdown().await
     }
@@ -551,12 +697,15 @@ pub(super) mod tests {
         v.held.lock().unwrap().insert("OLD".into(), 8.into());
         let mut rt = Runtime::start(&storage, "acct", &v, policy.clone()).await?;
         assert_eq!(
-            rt.select_position("same", "기존 종목", Utc::now()).await?,
-            "📌 이미 보유 중인 종목 : OLD"
+            rt.select_position("same", "기존 종목", Utc::now(), true)
+                .await?
+                .message,
+            "📌 이미 보유 중인 종목 : 기존 종목"
         );
         assert!(
-            rt.select_position("rotate", "새 종목", Utc::now())
+            rt.select_position("rotate", "새 종목", Utc::now(), true)
                 .await?
+                .message
                 .contains("접수")
         );
         assert!(rt.liquidate("unknown", Some("없는 이름")).await.is_err());
@@ -593,6 +742,7 @@ pub(super) mod tests {
         assert!(
             rt.liquidate("exit", Some("새 종목"))
                 .await?
+                .message
                 .contains("접수")
         );
         assert_eq!(v.sent.lock().unwrap()[2].quantity, 12);
@@ -615,11 +765,12 @@ pub(super) mod tests {
         };
         let mut rt = Runtime::start(&storage, "acct", &v, policy.clone()).await?;
         assert!(
-            rt.select_position("flat", "새 종목", Utc::now())
+            rt.select_position("flat", "새 종목", Utc::now(), true)
                 .await?
+                .message
                 .contains("접수")
         );
-        assert!(rt.liquidate("exit", None).await?.contains("확인"));
+        assert!(rt.liquidate("exit", None).await?.message.contains("확인"));
         assert!(rt.advance_liquidation().await?.is_none());
         rt.shutdown().await?;
         let mut rt = Runtime::start(&storage, "acct", &v, policy).await?;

@@ -306,6 +306,7 @@ pub(super) async fn apply_verified(
     );
     sqlx::query(
         "UPDATE account_positions SET holding=CASE WHEN $3 THEN $4 ELSE holding END,
+         position_opened_at=CASE WHEN $3 OR ($8::text IS NULL AND $4=0) THEN NULL ELSE position_opened_at END,
          holding_period=CASE WHEN $8::text IS NOT NULL THEN holding_period
              WHEN $4 > 0 THEN coalesce(holding_period,nextval('price_exit_period_seq'))
              ELSE NULL END,

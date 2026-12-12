@@ -14,6 +14,7 @@ path = "src/main.rs"
 fixture-broker = []
 
 [dependencies]
+httparse = "1"
 sha2 = "0.10"
 hex = "0.4"
 libc = "0.2"

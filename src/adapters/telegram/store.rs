@@ -122,6 +122,7 @@ impl OperatorStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let recognized = parsed.is_some();
         let mut request = None;
         if let Some((command, message_id, sender, sent_at)) = parsed.filter(|_| advanced == 1) {
             let (kind, argument) = command.audit_fields();
@@ -177,6 +178,17 @@ impl OperatorStore {
             }
         }
         tx.commit().await?;
+        if request.is_none() {
+            let reason = if advanced == 0 || recognized {
+                "이미 처리한 업데이트 또는 메시지"
+            } else {
+                "대화방·발신자·지원 명령 조건 불일치"
+            };
+            log::debug!(
+                "텔레그램 수신 제외 · 업데이트={} · {reason}",
+                update.update_id
+            );
+        }
         Ok(request)
     }
 

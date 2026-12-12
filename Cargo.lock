@@ -2216,6 +2216,7 @@ dependencies = [
  "clap",
  "hex",
  "hmac",
+ "httparse",
  "libc",
  "log",
  "percent-encoding",

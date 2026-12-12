@@ -1,8 +1,8 @@
-use super::{CommandOutput, Monitor, Notifications};
+use super::{CommandOutput, Monitor, Notifications, notifications::order_status};
 use crate::{
     adapters::{control::ControlCommand, telegram::NotificationKind as N},
     application::{
-        Broker, CancelOutcome, Runtime, SubmitOutcome,
+        Broker, CancelOutcome, PortfolioReply, PortfolioStatus, Runtime, SubmitOutcome,
         operator::{HELP_TEXT, OperatorCommand, OperatorRequest},
     },
     config::Config,
@@ -11,11 +11,28 @@ use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-fn submitted(result: SubmitOutcome, cfg: &Config, n: &Notifications) -> String {
+fn local_submission(
+    result: SubmitOutcome,
+    intent: &crate::domain::OrderIntent,
+    broker: &impl Broker,
+    cfg: &Config,
+    n: &Notifications,
+) -> Result<String> {
+    let detail = match &result {
+        SubmitOutcome::Accepted(id) => Some(format!("📨 주문 접수 : {id}")),
+        _ => None,
+    };
     let (kind, notice, reply) = match result {
         SubmitOutcome::Accepted(id) => (
             N::OrderTracking,
-            format!("📨 주문 접수 : {id}"),
+            format!(
+                "{} 접수 · {}",
+                intent.side.telegram_label(),
+                broker
+                    .symbol_name(&intent.symbol)
+                    .as_deref()
+                    .unwrap_or(&intent.symbol)
+            ),
             format!("주문 접수 {id}"),
         ),
         SubmitOutcome::Unknown => (
@@ -34,15 +51,32 @@ fn submitted(result: SubmitOutcome, cfg: &Config, n: &Notifications) -> String {
             format!("주문 차단: {reason}"),
         ),
     };
-    n.notify(cfg, kind, &notice);
-    reply
+    n.publish_with_log(
+        kind,
+        &notice,
+        detail.as_deref().unwrap_or(&notice),
+        cfg.telegram.mode,
+        cfg.telegram.quiet_hours.as_ref(),
+    );
+    ensure!(detail.is_some(), "{reply}");
+    Ok(reply)
 }
 
-fn local_submission(result: SubmitOutcome, cfg: &Config, n: &Notifications) -> Result<String> {
-    let success = matches!(result, SubmitOutcome::Accepted(_));
-    let message = submitted(result, cfg, n);
-    ensure!(success, "{message}");
-    Ok(message)
+fn local_portfolio_reply(
+    reply: PortfolioReply,
+    cfg: &Config,
+    n: &Notifications,
+) -> Result<(String, bool)> {
+    let kind = match reply.status {
+        PortfolioStatus::Accepted | PortfolioStatus::Pending => Some(N::OrderTracking),
+        PortfolioStatus::Unknown => Some(N::OrderUnknown),
+        PortfolioStatus::Rejected | PortfolioStatus::Blocked => Some(N::OrderRejected),
+        PortfolioStatus::Unchanged => None,
+    };
+    if let Some(kind) = kind {
+        n.notify(cfg, kind, &reply.message);
+    }
+    reply.control_reply()
 }
 
 async fn reload<B: Broker>(rt: &mut Runtime<'_, B>, cfg: &mut Config) -> Result<String> {
@@ -62,7 +96,11 @@ async fn reconcile<B: Broker>(
     rt.track_open().await?;
     let (count, blocked) = m.reconcile(rt, cfg, Some(n)).await?;
     let total = blocked.len();
-    let symbols = blocked.join(", ");
+    let symbols = blocked
+        .iter()
+        .map(|symbol| rt.broker.symbol_label(symbol))
+        .collect::<Vec<_>>()
+        .join(", ");
     Ok(match output {
         CommandOutput::Terminal => format!("계좌 대조 {count}종목, 차단 {total}종목 {symbols}"),
         CommandOutput::Telegram => {
@@ -87,26 +125,46 @@ pub(super) async fn local_command<B: Broker>(
     if cmd == ControlCommand::Status {
         return m.status(rt, cfg, CommandOutput::Terminal).await;
     }
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO local_operator_requests (account_key,operator_uid,request,reason)
-         VALUES ($1,$2,$3::jsonb,$4) RETURNING id",
+    let (id, portfolio_id): (i64, Option<String>) = sqlx::query_as(
+        "INSERT INTO local_operator_requests (account_key,operator_uid,request,reason,portfolio_request_id)
+         VALUES ($1,$2,$3::jsonb,$4,CASE WHEN $5 THEN replace(gen_random_uuid()::text,'-','') END)
+         RETURNING id,portfolio_request_id",
     )
     .bind(&rt.journal.account)
     .bind(i64::from(operator.0))
     .bind(serde_json::to_string(&cmd)?)
     .bind(operator.1)
+    .bind(matches!(cmd, ControlCommand::Buy { .. } | ControlCommand::Sell | ControlCommand::MuseBuyBtc | ControlCommand::MuseSellBtc))
     .fetch_one(&mut rt.journal.db)
     .await?;
-    let result = apply_local(cmd, rt, m, cfg, n).await;
-    let text = match &result {
-        Ok(text) => text.clone(),
-        Err(error) => error.to_string(),
+    let result = apply_local(cmd, portfolio_id.as_deref(), rt, m, cfg, n).await;
+    // A portfolio command may have submitted before journaling its result failed.
+    // Confirm the absence of every durable pre-dispatch claim before reporting a conflict.
+    let result = match (result, portfolio_id.as_deref()) {
+        (Err(error), Some(request)) => {
+            let started: Result<bool, sqlx::Error> = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM order_intents WHERE account_key=$1 AND client_order_id IN ($2 || 's',$2 || 'b'))
+                 OR EXISTS(SELECT FROM pending_liquidations WHERE account_key=$1 AND request_id=$2)
+                 OR EXISTS(SELECT FROM portfolio_switches WHERE account_key=$1 AND request_id=$2)"
+            ).bind(&rt.journal.account).bind(request).fetch_one(&mut rt.journal.db).await;
+            let status = if matches!(started, Ok(false)) {
+                PortfolioStatus::Blocked
+            } else {
+                PortfolioStatus::Unknown
+            };
+            PortfolioReply::no_order(status, error.to_string()).control_reply()
+        }
+        (other, _) => other,
+    };
+    let (text, succeeded) = match &result {
+        Ok(reply) => reply.clone(),
+        Err(error) => (error.to_string(), false),
     };
     if sqlx::query(
         "UPDATE local_operator_requests SET completed_at=now(),succeeded=$2,result=$3 WHERE id=$1",
     )
     .bind(id)
-    .bind(result.is_ok())
+    .bind(succeeded)
     .bind(&text)
     .execute(&mut rt.journal.db)
     .await
@@ -118,19 +176,47 @@ pub(super) async fn local_command<B: Broker>(
             N::RuntimeError,
             &format!("❌ 로컬 명령 기록 실패 : {id} · 처리 결과 : {text}"),
         );
-        anyhow::bail!(detail);
+        if portfolio_id.is_some() && result.is_ok() {
+            log::error!("{detail}");
+        } else {
+            anyhow::bail!(detail);
+        }
     }
-    result
+    result.map(|(text, _)| text)
 }
 
 async fn apply_local<B: Broker>(
     cmd: ControlCommand,
+    portfolio_id: Option<&str>,
     rt: &mut Runtime<'_, B>,
     m: &mut Monitor,
     cfg: &mut Config,
     n: &Notifications,
-) -> Result<String> {
-    Ok(match cmd {
+) -> Result<(String, bool)> {
+    let message = match cmd {
+        ControlCommand::Buy { symbol } => {
+            let id = portfolio_id.context("missing local portfolio request ID")?;
+            let reply = rt
+                .select_position(id, &symbol, chrono::Utc::now(), true)
+                .await?;
+            return local_portfolio_reply(reply, cfg, n);
+        }
+        ControlCommand::MuseBuyBtc | ControlCommand::MuseSellBtc => {
+            let id = portfolio_id.context("missing Muse request ID")?;
+            let reply = if cmd == ControlCommand::MuseBuyBtc {
+                rt.select_position(id, "KRW-BTC", chrono::Utc::now(), false)
+                    .await?
+            } else {
+                rt.liquidate(id, Some("KRW-BTC")).await?
+            };
+            return local_portfolio_reply(reply, cfg, n);
+        }
+        ControlCommand::Sell => {
+            let id = portfolio_id.context("missing local portfolio request ID")?;
+            rt.clear_switch().await?;
+            let reply = rt.liquidate(id, None).await?;
+            return local_portfolio_reply(reply, cfg, n);
+        }
         ControlCommand::Status => m.status(rt, cfg, CommandOutput::Terminal).await?,
         ControlCommand::Quote { symbol } => {
             use crate::domain::MarketQuote;
@@ -140,10 +226,10 @@ async fn apply_local<B: Broker>(
                     .await
                     .context("broker quote timed out")??;
             match quote {
-                MarketQuote::Closed => serde_json::json!({"symbol": symbol,"closed":true}),
-                MarketQuote::Open(None) => serde_json::json!({"symbol": symbol,"available":false}),
+                MarketQuote::Closed => serde_json::json!({"symbol": symbol, "symbol_name":rt.broker.symbol_name(&symbol),"closed":true}),
+                MarketQuote::Open(None) => serde_json::json!({"symbol": symbol, "symbol_name":rt.broker.symbol_name(&symbol),"available":false}),
                 MarketQuote::Open(Some(q)) => {
-                    serde_json::json!({"symbol":q.symbol, "bid":q.bid, "ask":q.ask,
+                    serde_json::json!({"symbol":q.symbol, "symbol_name":rt.broker.symbol_name(&symbol), "bid":q.bid, "ask":q.ask,
                     "observed_at":q.observed_at, "valid":q.valid(&symbol,chrono::Utc::now())})
                 }
             }
@@ -151,16 +237,26 @@ async fn apply_local<B: Broker>(
         }
         ControlCommand::Holdings { symbol } => {
             let (snapshot, reconciliation) = rt.reconcile_symbol(&symbol).await?;
-            let s = snapshot.context("account snapshot unavailable")?;
-            serde_json::json!({"symbol":symbol, "observed_at":s.observed_at, "holding":s.holding,
+            let s = snapshot.context("계좌 잔고와 미체결 주문 조회 결과를 확인할 수 없습니다")?;
+            serde_json::json!({"symbol":symbol, "symbol_name":rt.broker.symbol_name(&symbol), "observed_at":s.observed_at, "holding":s.holding,
                 "available":s.available, "open_orders":s.open_orders, "blocked":reconciliation.reason}).to_string()
         }
         ControlCommand::Reload => reload(rt, cfg).await?,
         ControlCommand::Reconcile => reconcile(rt, m, cfg, n, CommandOutput::Terminal).await?,
-        ControlCommand::Submit { intent } => local_submission(rt.submit(&intent).await?, cfg, n)?,
-        ControlCommand::Revise { original, intent } => {
-            local_submission(rt.revise(&original, &intent).await?, cfg, n)?
-        }
+        ControlCommand::Submit { intent } => local_submission(
+            rt.submit(&intent).await?,
+            &intent,
+            rt.broker.as_ref(),
+            cfg,
+            n,
+        )?,
+        ControlCommand::Revise { original, intent } => local_submission(
+            rt.revise(&original, &intent).await?,
+            &intent,
+            rt.broker.as_ref(),
+            cfg,
+            n,
+        )?,
         ControlCommand::Cancel { id } => {
             let result = rt.cancel(&id).await?;
             if result == CancelOutcome::Received {
@@ -193,6 +289,7 @@ async fn apply_local<B: Broker>(
             .await?;
             let text = format!("취소 요청 {id}: {result:?} · 주문 상태 {status}");
             if result == CancelOutcome::Unknown {
+                let status = order_status(&status);
                 n.notify(
                     cfg,
                     N::OrderUnknown,
@@ -202,7 +299,8 @@ async fn apply_local<B: Broker>(
             }
             text
         }
-    })
+    };
+    Ok((message, true))
 }
 
 pub(super) async fn telegram_command<B: Broker>(
@@ -226,13 +324,16 @@ pub(super) async fn telegram_command<B: Broker>(
         ),
         OperatorCommand::Reload => format!("🔄 설정 갱신 : {}", reload(rt, cfg).await?),
         OperatorCommand::Reconcile => reconcile(rt, m, cfg, n, CommandOutput::Telegram).await?,
-        OperatorCommand::Liquidate => rt.liquidate(&req.client_order_id, None).await?,
+        OperatorCommand::Liquidate => rt.liquidate(&req.client_order_id, None).await?.message,
         OperatorCommand::ManualBuy { symbol, sent_at } => {
-            rt.select_position(&req.client_order_id, symbol, *sent_at)
+            rt.select_position(&req.client_order_id, symbol, *sent_at, true)
                 .await?
+                .message
         }
         OperatorCommand::EmergencySell(symbol) => {
-            rt.liquidate(&req.client_order_id, Some(symbol)).await?
+            rt.liquidate(&req.client_order_id, Some(symbol))
+                .await?
+                .message
         }
     })
 }

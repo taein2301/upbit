@@ -42,7 +42,7 @@ fn invalid_trading_mode_exits_without_printing_credentials() {
     let output = bot_command()
         .args(["start", "--config"])
         .arg(config.path())
-        .env("UPBIT_PROD_CREDENTIALS", "credential-that-must-be-redacted")
+        .env("UPBIT_CREDENTIALS", "credential-that-must-be-redacted")
         .env(
             "UPBIT_DATABASE_URL",
             "postgres://secret-user:secret-password@localhost/db",
@@ -77,7 +77,7 @@ fn default_build_rejects_the_replay_adapter() {
     let help = bot_command().arg("--help").output().unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("replay-quotes"));
     let output = bot_command()
-        .args(["start", "--config", "config/fixture.yaml"])
+        .args(["start", "--config", "test/fixture.yaml"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -128,7 +128,7 @@ fn replay_uses_recorded_arrival_times_and_rejects_out_of_order_input() {
 #[test]
 fn fixture_cannot_fall_back_to_the_operational_database() {
     let output = bot_command()
-        .args(["start", "--config", "config/fixture.yaml"])
+        .args(["start", "--config", "test/fixture.yaml"])
         .env_remove("UPBIT_INTEGRATION_DATABASE_URL")
         .env("UPBIT_FIXTURE_CREDENTIALS", "fixture-only")
         .env("UPBIT_DATABASE_URL", "postgresql://127.0.0.1/production")
@@ -136,4 +136,79 @@ fn fixture_cannot_fall_back_to_the_operational_database() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("storage.dsn_env"));
+}
+
+#[test]
+fn start_applies_logging_settings_and_cli_overrides_to_both_outputs() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join("config.yaml");
+    let file = home.path().join("logs/test-bot.log");
+    let yaml = r#"
+app: {name: test-bot, log_level: debug}
+logging: {level: INFO, format: '{level}|{message}', rotation: '08:30'}
+trading: {mode: live}
+broker: {adapter: unregistered, credentials_env: TEST_CREDENTIALS}
+storage: {dsn_env: TEST_DSN, schema: test}
+"#;
+    std::fs::write(&config, yaml)?;
+    let start = |args: &[&str]| {
+        bot_command()
+            .arg("start")
+            .args(args)
+            .arg("--config")
+            .arg(&config)
+            .env("HOME", home.path())
+            .env("TEST_CREDENTIALS", "unused")
+            .env("TEST_DSN", "postgresql://localhost/unused")
+            .output()
+    };
+    // An unregistered broker exits before any broker connection or database access.
+    let normal = start(&[])?;
+    assert!(!normal.status.success());
+    let version = trading_runtime::application::service::STARTUP_VERSION;
+    let digits = version.strip_prefix('V').expect("version starts with V");
+    assert!(digits.len() == 8 && digits.bytes().all(|c| c.is_ascii_digit()));
+    let startup = format!("CRITICAL|서비스 기동 시작 · test-bot · 버전={version}\n");
+    assert!(normal.stderr.starts_with(startup.as_bytes()));
+    assert_eq!(std::fs::read(&file)?, normal.stderr);
+    let debug = start(&["--log-level", "DEBUG"])?;
+    assert!(
+        debug
+            .stderr
+            .starts_with("DEBUG|서비스 설정 검증 완료 · test-bot\n".as_bytes())
+    );
+    assert_eq!(
+        std::fs::read(&file)?,
+        [normal.stderr, debug.stderr].concat()
+    );
+
+    let expired = file.with_extension("log_20000101");
+    std::fs::write(&expired, "expired")?;
+    std::fs::write(
+        &config,
+        yaml.replace(
+            "rotation: '08:30'",
+            "rotation: '100 KB', retention: '5 days'",
+        ),
+    )?;
+    let with_retention = start(&[])?;
+    assert!(with_retention.stderr.starts_with(b"CRITICAL|"));
+    assert!(!expired.exists());
+
+    let legacy = yaml
+        .lines()
+        .filter(|line| !line.starts_with("logging:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&config, legacy)?;
+    let legacy = start(&[])?;
+    assert!(
+        String::from_utf8(legacy.stderr)?.contains("][DEBUG] 서비스 설정 검증 완료 · test-bot")
+    );
+
+    std::fs::write(&config, yaml.replace("08:30", "24:00"))?;
+    let invalid = start(&[])?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8(invalid.stderr)?.contains("logging.rotation"));
+    Ok(())
 }

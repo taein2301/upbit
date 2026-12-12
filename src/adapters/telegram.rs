@@ -38,6 +38,27 @@ pub enum NotificationKind {
     SessionReport,
 }
 
+impl NotificationKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::DailyReport => "일일 보고",
+            Self::OrderRejected => "주문 거절",
+            Self::OrderUnknown => "주문 접수 미확정",
+            Self::ReconcileBlocked => "계좌 대조 차단",
+            Self::QuoteDelayed => "시세 지연",
+            Self::RuntimeError => "서비스 오류",
+            Self::Startup => "서비스 기동",
+            Self::Shutdown => "서비스 종료",
+            Self::OrderTracking => "주문 추적",
+            Self::PartialFill => "부분 체결",
+            Self::Filled => "전량 체결",
+            Self::QuoteResumed => "시세 수신 재개",
+            Self::EveningReport => "저녁 보고",
+            Self::SessionReport => "거래 시간대 보고",
+        }
+    }
+}
+
 impl NotificationMode {
     pub fn includes(self, kind: NotificationKind) -> bool {
         use NotificationKind::*;
@@ -152,20 +173,58 @@ pub struct Telegram {
 #[derive(Deserialize)]
 struct ApiResponse<T> {
     ok: bool,
-    error_code: Option<u16>,
+    error_code: Option<Value>,
     result: Option<T>,
 }
 
+#[derive(Clone, Copy)]
+struct TelegramMethod {
+    id: &'static str,
+    name: &'static str,
+}
+
+impl std::fmt::Display for TelegramMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "텔레그램 {} ({})", self.id, self.name)
+    }
+}
+
+const GET_ME: TelegramMethod = TelegramMethod {
+    id: "getMe",
+    name: "봇 인증 확인",
+};
+const GET_UPDATES: TelegramMethod = TelegramMethod {
+    id: "getUpdates",
+    name: "새 메시지 조회",
+};
+const SEND_MESSAGE: TelegramMethod = TelegramMethod {
+    id: "sendMessage",
+    name: "메시지 발신",
+};
+
 enum ApiError {
-    Gateway,
+    Gateway(anyhow::Error),
     Failed(anyhow::Error),
 }
 
 impl ApiError {
+    fn rejected(method: TelegramMethod, status: StatusCode, code: Option<&Value>) -> Self {
+        let detail = match code.filter(|v| v.is_number() || v.is_string()) {
+            Some(code) => anyhow!("{method} · HTTP {} error_code={code}", status.as_u16()),
+            None => anyhow!("{method} · HTTP {}", status.as_u16()),
+        };
+        if status == StatusCode::BAD_GATEWAY
+            || (status.is_success() && code.and_then(Value::as_i64) == Some(502))
+        {
+            Self::Gateway(detail)
+        } else {
+            Self::Failed(detail)
+        }
+    }
+
     fn into_error(self) -> anyhow::Error {
         match self {
-            Self::Gateway => anyhow!("Telegram returned HTTP 502"),
-            Self::Failed(err) => err,
+            Self::Gateway(err) | Self::Failed(err) => err,
         }
     }
 }
@@ -173,41 +232,35 @@ impl ApiError {
 async fn call<T: DeserializeOwned>(
     client: &Client,
     endpoint: &str,
-    method: &str,
+    method: TelegramMethod,
     body: Value,
 ) -> Result<T, ApiError> {
     let response = client
-        .post(format!("{endpoint}/{method}"))
+        .post(format!("{endpoint}/{}", method.id))
         .json(&body)
         .send()
         .await
-        .map_err(|_| ApiError::Failed(anyhow!("Telegram {method} connection failed")))?;
+        .map_err(|_| ApiError::Failed(anyhow!("{method} · 서버 연결 실패")))?;
     let status = response.status();
-    if status == StatusCode::BAD_GATEWAY {
-        return Err(ApiError::Gateway);
-    }
     if !status.is_success() {
-        return Err(ApiError::Failed(anyhow!(
-            "Telegram {method} returned HTTP {}",
-            status.as_u16()
-        )));
+        let body = response.json::<Value>().await.ok();
+        let code = body.as_ref().and_then(|v| v.get("error_code"));
+        return Err(ApiError::rejected(method, status, code));
     }
     let response: ApiResponse<T> = response
         .json()
         .await
-        .map_err(|_| ApiError::Failed(anyhow!("invalid Telegram {method} response")))?;
+        .map_err(|_| ApiError::Failed(anyhow!("{method} · 응답 본문 형식 오류")))?;
     if !response.ok {
-        if response.error_code == Some(502) {
-            return Err(ApiError::Gateway);
-        }
-        return Err(ApiError::Failed(anyhow!(
-            "Telegram rejected {method} (code {:?})",
-            response.error_code
-        )));
+        return Err(ApiError::rejected(
+            method,
+            status,
+            response.error_code.as_ref(),
+        ));
     }
     response
         .result
-        .ok_or_else(|| ApiError::Failed(anyhow!("missing Telegram {method} result")))
+        .ok_or_else(|| ApiError::Failed(anyhow!("{method} · 응답에 result 필드 누락")))
 }
 
 impl Telegram {
@@ -243,7 +296,7 @@ impl Telegram {
             .build()
             .context("cannot initialize Telegram client")?;
         let endpoint = format!("{base}/bot{token}");
-        let me: User = call(&client, &endpoint, "getMe", json!({}))
+        let me: User = call(&client, &endpoint, GET_ME, json!({}))
             .await
             .map_err(ApiError::into_error)?;
         ensure!(me.is_bot && me.id > 0, "invalid Telegram bot identity");
@@ -271,7 +324,7 @@ impl Telegram {
             match call(
                 &self.client,
                 &self.endpoint,
-                "getUpdates",
+                GET_UPDATES,
                 json!({
                     "offset": offset, "timeout": 20, "allowed_updates": ["message"]
                 }),
@@ -279,8 +332,13 @@ impl Telegram {
             .await
             {
                 Ok(updates) => return Ok(updates),
-                Err(ApiError::Gateway) => {
-                    self.warn_gateway(Instant::now());
+                Err(ApiError::Gateway(error)) => {
+                    if self.should_warn_gateway(Instant::now()) {
+                        log::warn!(
+                            "텔레그램 새 메시지 조회 실패 · {error} · {}초 후 재시도",
+                            delay.as_secs()
+                        );
+                    }
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(15));
                 }
@@ -289,7 +347,7 @@ impl Telegram {
         }
     }
 
-    fn warn_gateway(&self, now: Instant) -> bool {
+    fn should_warn_gateway(&self, now: Instant) -> bool {
         let mut last = self
             .last_gateway_warning
             .lock()
@@ -298,7 +356,6 @@ impl Telegram {
             return false;
         }
         *last = Some(now);
-        eprintln!("WARN Telegram polling returned HTTP 502, retrying");
         true
     }
 
@@ -322,14 +379,19 @@ impl Telegram {
     }
 
     async fn send_part(&self, text: &str) -> Result<()> {
-        let _: Value = call(
+        let receipt: Value = call(
             &self.client,
             &self.endpoint,
-            "sendMessage",
+            SEND_MESSAGE,
             json!({"chat_id": self.chat_id, "text": text}),
         )
         .await
         .map_err(ApiError::into_error)?;
+        if let Some(id) = receipt["message_id"].as_i64() {
+            log::info!("텔레그램 발신 완료 · 메시지={id}");
+        } else {
+            log::info!("텔레그램 발신 완료");
+        }
         Ok(())
     }
 
@@ -350,4 +412,4 @@ impl Telegram {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
