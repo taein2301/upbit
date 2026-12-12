@@ -81,6 +81,11 @@ pub struct AmendmentEvidence {
 /// is definitive. Transport errors leave an intent eligible for lookup.
 #[allow(async_fn_in_trait)]
 pub trait Broker {
+    /// Run the venue's receive-only feed for the lifetime of the service.
+    async fn stream(&self, _feed: &super::realtime::Realtime) -> Result<()> {
+        std::future::pending().await
+    }
+
     /// Use only cached metadata here so displaying a log never delays an order.
     fn symbol_name(&self, _symbol: &str) -> Option<String> {
         None

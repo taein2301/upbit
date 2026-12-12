@@ -1,4 +1,5 @@
 use super::notifications::{Notifications, notification_valuation, order_status};
+use crate::adapters::local_api::{BUY_REQUEST_REASON, MUSE_BUY_REQUEST_REASON};
 use crate::{
     adapters::telegram::NotificationKind,
     application::{
@@ -53,18 +54,26 @@ impl Fill {
         valuation: Option<&AccountValuation>,
     ) -> FillMessage {
         let symbol = format!("{}({})", self.symbol, name.unwrap_or("종목명 미확인"));
-        let display = name.unwrap_or(&self.symbol);
+        let instrument = if name.is_some() {
+            &symbol
+        } else {
+            &self.symbol
+        };
         let buy = self.side == "BUY";
         let side = if buy { "매수" } else { "매도" };
-        let status = if self.status == "filled" {
-            "전량 체결"
+        let (icon, status) = if self.status == "filled" {
+            ("✅", "전량 체결")
         } else {
-            "부분 체결"
+            ("⏳", "부분 체결")
         };
-        let icon = if self.status == "filled" {
-            "✅"
+        let chat_status = if buy && self.status == "filled" {
+            "체결"
         } else {
-            "⏳"
+            status
+        };
+        let terminal = match self.status.as_str() {
+            "cancelled" | "expired" | "rejected" => format!(" ({})", order_status(&self.status)),
+            _ => String::new(),
         };
         let currency = Some(self.currency.as_str());
         let reported = self
@@ -83,47 +92,19 @@ impl Fill {
             ""
         };
         let gross_text = amount(gross, currency);
-        let direction = if buy {
-            crate::domain::Side::Buy
-        } else {
-            crate::domain::Side::Sell
-        }
-        .telegram_label();
-        let cumulative = if self.status == "filled" {
-            ""
-        } else {
-            "누적 "
-        };
-        let estimated = if from_average.is_some() {
-            " (추정)"
-        } else {
-            ""
-        };
-        let terminal = match self.status.as_str() {
-            "cancelled" | "expired" | "rejected" => format!(" ({})", order_status(&self.status)),
-            _ => String::new(),
-        };
-        let chat_amount = gross_text.replace(" 원", "원");
         let equity = amount(
             valuation.map(|v| &v.equity),
             valuation.map(|v| v.currency.as_str()),
         );
-        let reason = self.reason.as_deref().unwrap_or("확인불가");
-        let mut body = format!(
-            "{icon} {side} {status} · {symbol}\n주문번호 : {} · 주문 상태 : {}\n사유 : {}\n누적 체결 수량 : {}\n평균 체결가 : {}\n누적 {side}금액 : {}{amount_basis}\n체결 수수료 : {}",
-            self.broker_order_id,
-            order_status(&self.status),
-            reason,
-            self.filled.normalized().to_plain_string(),
-            amount(self.average_price.as_ref(), currency),
-            gross_text,
+        let reason = match self.reason.as_deref() {
+            Some(BUY_REQUEST_REASON | MUSE_BUY_REQUEST_REASON) if buy => "API 매수",
+            other => other.unwrap_or("확인불가"),
+        };
+        let mut details = format!(
+            "누적 {side}금액 : {gross_text}{amount_basis}\n체결 수수료 : {}",
             amount(self.fees.as_ref(), self.fee_currency.as_deref())
         );
-        let chat = if buy {
-            format!(
-                "{direction} {status}{terminal} · {display} · {cumulative}{chat_amount}{estimated}"
-            )
-        } else {
+        if !buy {
             let basis = self
                 .pre_sale_cost
                 .as_ref()
@@ -137,11 +118,18 @@ impl Fill {
             let gain = gross
                 .zip(basis.as_ref())
                 .map(|(value, basis)| value - basis);
-            let pct = gain
-                .as_ref()
-                .zip(basis.as_ref())
-                .map(|(gain, basis)| format!("{}%", (gain * 100u8 / basis).round(2)))
-                .unwrap_or_else(|| "확인불가".into());
+            let (arrow, pct) = gain.as_ref().zip(basis.as_ref()).map_or_else(
+                || ("", "확인불가".to_owned()),
+                |(gain, basis)| {
+                    let rate = (gain * 100u8 / basis).round(2);
+                    let arrow = match rate.cmp(&BigDecimal::from(0)) {
+                        std::cmp::Ordering::Greater => "📈 ",
+                        std::cmp::Ordering::Less => "📉 ",
+                        std::cmp::Ordering::Equal => "➖ ",
+                    };
+                    (arrow, format!("{rate:.2}%"))
+                },
+            );
             let held = self
                 .position_opened_at
                 .zip(self.confirmed_at)
@@ -168,39 +156,24 @@ impl Fill {
                     value.round(8)
                 }
             });
-            let gain_text = if let Some(value) = &gain {
-                let sign = if value > 0 { "+" } else { "" };
-                format!(
-                    "{sign}{}{estimate} (비용 전)",
-                    amount(Some(value), currency).replace(" 원", "원")
-                )
-            } else {
-                "확인불가".into()
-            };
-            body.push_str(&format!(
-                "\n실현손익(수수료·세금 전) : {}{estimate}\n수익률(동일 기준) : {pct}{estimate}\n보유시간(체결 확인 기준) : {held}",
+            details.push_str(&format!(
+                "\n실현손익(수수료·세금 전) : {}{estimate}\n{arrow}수익률(동일 기준) : {pct}{estimate}\n보유시간(체결 확인 기준) : {held}",
                 amount(gain.as_ref(), currency)
             ));
-            let instrument = if name.is_some() {
-                &symbol
-            } else {
-                &self.symbol
-            };
-            format!(
-                "{direction} {status}{terminal} · {cumulative}{chat_amount}{estimated}\n\
-                 📌 종목 : {instrument}\n\
-                 📝 사유 : {reason}\n\
-                 📈 수익률 : {pct}{estimate}\n\
-                 🕒 보유시간 : {held}\n\
-                 💰 이번 매도 손익 : {gain_text}\n\
-                 💼 현재평가액 : {} ({VALUATION_BASIS})",
-                equity.replace(" 원", "원")
-            )
-        };
-        body.push_str(&format!(
-            "\n현재평가액 : {equity}\n평가 기준 : {VALUATION_BASIS}"
-        ));
-        FillMessage { chat, log: body }
+        }
+        details.push_str(&format!("\n현재평가액 : {equity}"));
+        FillMessage {
+            chat: format!(
+                "{icon} {side} {chat_status}{terminal} · {instrument}\n사유 : {reason}\n{details}"
+            ),
+            log: format!(
+                "{icon} {side} {status} · {symbol}\n주문번호 : {} · 주문 상태 : {}\n사유 : {reason}\n누적 체결 수량 : {}\n평균 체결가 : {}\n{details}\n평가 기준 : {VALUATION_BASIS}",
+                self.broker_order_id,
+                order_status(&self.status),
+                self.filled.normalized().to_plain_string(),
+                amount(self.average_price.as_ref(), currency)
+            ),
+        }
     }
 }
 

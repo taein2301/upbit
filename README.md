@@ -4,7 +4,20 @@
 
 **기본 매매 설정은 실매수·실매도 허용, 손절 1%, 익절 1%다.** 계좌에 보유분이 있으면 Telegram 메시지 없이도 시장가 매도가 발생할 수 있다. 조회만 확인하려면 기동 전에 [config.yaml](config.yaml)의 `trading.buy_enabled`와 `trading.sell_enabled`를 모두 `false`로 설정한다.
 
-[Telegram 메시지 발송 조건과 예시](docs/telegram-messages.md)에서 🔴 매수·🔵 매도, 종목 교체와 손절·익절 알림과 `전일평가액 : 확인불가` 등 계좌 보고의 표시 형식을 확인할 수 있다.
+[Telegram 메시지 발송 조건과 예시](docs/telegram-messages.md)에서 매수·매도 체결, 종목 교체와 손절·익절 알림 및 `전일평가액 : 확인불가` 등 계좌 보고의 표시 형식을 확인할 수 있다.
+
+업비트 공개 WebSocket에서 원화 마켓 체결가·호가를 받고, 인증된 별도 연결에서 내 주문 이벤트를 받습니다. 손절·익절 조건을 감지하면 주문 직전에 REST로 가격과 계좌 상태를 다시 확인합니다. 연결이 끊기면 REST 조회로 감시를 이어가고, 재연결 시 주문과 잔고를 대조합니다.
+
+## 주문과 보고 운영 요약
+
+| 확인할 내용 | 동작과 기록 위치 |
+| --- | --- |
+| 로컬 매수·매도 | `POST /buy`는 종목과 주문 가능 금액을 기준으로 시장가 매수를 요청한다. `POST /sell`은 단일 보유 종목의 시장가 전량 매도를 요청한다. 호출 방법과 미확정 응답 처리는 [로컬 주문 API 명세](docs/local-order-api.md)를 참고한다. |
+| 체결 알림 | 정상 주문 접수와 일반 주문 추적은 서비스 로그에 남긴다. `full` 모드의 매수·매도 체결은 텔레그램으로 보내며, API 매수의 사유는 `API 매수`다. [텔레그램 메시지 예시](docs/telegram-messages.md) |
+| 08:40 일일 보고 | 서울 시각 기준 전일 08:40 회차와 비교한다. 해당 분에 검증한 평가액을 DB에 저장하고, 보고서 생성 중 재시작되면 저장한 값을 다시 읽는다. 전일 자료가 없으면 비교 사유를 표시한다. |
+| 자정 결산 | 한국 날짜별 체결 건수·금액·수수료와 시작·마감 평가액은 [대시보드 일일 결산](#대시보드-일일-결산)에서 조회한다. |
+
+세 서비스를 함께 설치한 macOS 작업공간에서는 상위 디렉터리의 `./restart-all.sh`로 업비트·키움·토스를 순서대로 재기동한다. 각 서비스의 새 PID와 기동 완료 로그를 확인한 뒤 다음 서비스로 넘어간다.
 
 ## 계좌 없이 실행 확인
 
@@ -26,7 +39,7 @@ cargo run --locked --features fixture-broker -- replay-quotes --symbol TEST --in
 
 서비스는 터미널과 `~/logs/<앱 이름>.log`에 기록합니다. `rotation: "00:00"`은 해당 로컬 시각 이후 첫 기록에서, `rotation: "100 MB"`는 다음 기록을 쓰면 지정 크기를 넘을 때 파일을 교체합니다. `KB/MB/GB`는 1000 단위, `KiB/MiB/GiB`는 1024 단위입니다. 같은 날짜의 보관본에는 일련번호가 붙습니다. `retention: "5 days"`이면 기동·회전 시 로컬 날짜 기준으로 5일보다 오래된 해당 앱의 보관본을 삭제합니다. 일·주 단위를 지정할 수 있고 생략하면 보관본을 유지합니다.
 
-`full` 모드의 🔴 매수 체결 알림은 종목과 체결금액을 한 줄에 표시합니다. 🔵 매도 체결 알림은 체결금액 아래에 종목, 매도 사유, 수익률, 보유시간, 이번 매도 손익, 현재평가액을 한 줄씩 표시합니다. 손익과 수익률은 수수료·세금 차감 전 기준입니다. 주문번호와 수량, 수수료는 서비스 로그에서 확인할 수 있습니다.
+`full` 모드의 체결 알림은 종목 코드와 이름 아래에 사유, 누적 매매금액, 수수료, 현재평가액을 표시합니다. 매도에는 수수료·세금 전 실현손익, 수익률(📈 상승·📉 하락·➖ 보합), 보유시간도 표시합니다. 주문번호는 서비스 로그에서 확인할 수 있습니다.
 
 ## 로컬 시장가 주문 API
 
@@ -99,3 +112,29 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
 cargo build --release --locked
 ```
+
+## 총평가액 조회
+
+저장 기준은 원화 잔고(주문 등에 묶인 금액 포함)와 보유 코인의 원화 평가액 합계다. 계좌별 최신 관측값과 관측 시각을 다음과 같이 조회한다.
+
+```sql
+SELECT DISTINCT ON (account_key) account_key,
+       observed_at AT TIME ZONE 'Asia/Seoul' AS observed_at_kst, equity AS total_equity
+FROM upbit.account_valuations
+WHERE currency = 'KRW'
+ORDER BY account_key, observed_at DESC;
+```
+
+## 대시보드 일일 결산
+
+`upbit.daily_settlements`에서 계좌당 하루 한 행을 조회한다. `settlement_date`는 한국 날짜이며, 그날 00:00부터 다음 날 00:00 직전까지 DB에서 확인한 체결을 합산한다. 자정을 걸친 주문은 각 날짜에 확인된 금액과 수수료 증가분을 기록한다. 매수·매도 건수는 그날 체결된 고유 주문 수다.
+
+```sql
+SELECT settlement_date, account_key, currency, opening_equity, closing_equity,
+       equity_change, equity_change_pct, buy_orders, sell_orders, buy_value, sell_value,
+       fees, valuation_at, valuation_issue
+FROM upbit.daily_settlements
+ORDER BY settlement_date DESC, account_key;
+```
+
+자정 첫 1분에 확인한 평가액을 마감 평가액으로 저장한다. `equity_change`와 `equity_change_pct`는 시작·마감 평가액의 차이와 증감률이다. 과거 결산과 서비스 중단 중 빠진 날짜는 보관된 장부로 복구한다. 자정 평가 기록이나 거래 금액을 확인할 수 없으면 해당 값은 `NULL`이다. 결산은 `report_checkpoints`의 `midnight_settlement` 행에 저장하며 텔레그램 발송은 기존 보고 일정을 따른다.

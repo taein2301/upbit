@@ -4,7 +4,10 @@ mod fill_notifications;
 mod monitoring;
 mod notifications;
 
-use super::{Broker, Runtime, SubmitOutcome, operator::OperatorStore};
+use super::{
+    Broker, Runtime, SubmitOutcome,
+    operator::{OperatorReply, OperatorStore},
+};
 use crate::{
     adapters::{
         control::ControlServer,
@@ -29,7 +32,7 @@ enum CommandOutput {
     Telegram,
 }
 
-pub const STARTUP_VERSION: &str = "V26121207";
+pub const STARTUP_VERSION: &str = "V26121210";
 
 /// Register an authenticated broker in the clone's bootstrap and call this
 /// function to run operator commands and configured spot price exits.
@@ -126,9 +129,9 @@ async fn handle_telegram_update<B: Broker>(
                 "텔레그램 명령 처리 실패 · 업데이트={} · {e:#}",
                 update.update_id
             );
-            format!("❌ 요청 처리 실패 : {e}")
+            OperatorReply::Message(format!("❌ 요청 처리 실패 : {e}"))
         });
-    store.finish(&request, &answer).await?;
+    store.finish(&request, answer.text()).await?;
     notices.reply(answer);
     Ok(())
 }
@@ -194,7 +197,11 @@ async fn serve<B: Broker>(
     let mut replay = Replay::Submit;
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let realtime = monitor.realtime.clone();
+    let stream = broker.stream(&realtime);
     enum Event {
+        Trade,
+        Account,
         Tick,
         Local(
             crate::adapters::control::ControlCommand,
@@ -239,14 +246,25 @@ async fn serve<B: Broker>(
             let incoming = async {
                 tokio::select! {
                     _=tick.tick()=>Ok(Event::Tick),
+                    _=realtime.trade_notification()=>Ok(Event::Trade),
+                    _=realtime.order_notification()=>Ok(Event::Account),
                     cmd=socket.next()=>cmd.map(|(cmd,reply)|Event::Local(cmd,reply)),
                     Some(frame)=poller.receive()=>Ok(Event::Telegram(frame)),
                 }
             };
             let event = tokio::select! { biased; _=&mut stop=>break, event=incoming=>event?, };
+            if matches!(event, Event::Trade) && !monitor.exit_triggered(&config) {
+                continue;
+            }
             let work = async {
                 rt.check_lock().await?;
                 match event {
+                    Event::Trade => monitor.check_exit(&mut rt, &config, &notices).await?,
+                    Event::Account => {
+                        monitor.refresh_orders(&mut rt, &config, &notices).await?;
+                        rt.recover().await?;
+                        monitor.reconcile(&mut rt, &config, Some(&notices)).await?;
+                    }
                     Event::Tick => {
                         let replaying = recording.is_some() && !matches!(replay, Replay::Done);
                         if let Some(request) = recording.filter(|_| replaying) {
@@ -260,7 +278,9 @@ async fn serve<B: Broker>(
                                 Err(error) => {
                                     rt.check_lock().await?;
                                     rt.clear_liquidation().await?;
-                                    notices.reply(format!("🚨 긴급 매도 중단 : {error}"));
+                                    notices.reply(OperatorReply::Message(format!(
+                                        "🚨 긴급 매도 중단 : {error}"
+                                    )));
                                 }
                             }
                             match rt.advance_switch().await {
@@ -269,7 +289,9 @@ async fn serve<B: Broker>(
                                 Err(error) => {
                                     rt.check_lock().await?;
                                     rt.clear_switch().await?;
-                                    notices.reply(format!("⛔ 교체 중단 : {error}"));
+                                    notices.reply(OperatorReply::Message(format!(
+                                        "⛔ 교체 중단 : {error}"
+                                    )));
                                 }
                             }
                         }
@@ -325,6 +347,7 @@ async fn serve<B: Broker>(
     };
     let result: Result<()> = tokio::select! {
         result=owner=>result,
+        result=stream=>result.and(Err(anyhow::anyhow!("WebSocket 수신 종료"))),
         result=refresh_names=>result,
         result=api.serve()=>result,
         result=scheduler=>result.and(Err(anyhow::anyhow!("report scheduler exited"))),

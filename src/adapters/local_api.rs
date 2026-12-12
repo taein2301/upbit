@@ -13,6 +13,9 @@ use tokio::{
     time::timeout,
 };
 
+pub(crate) const BUY_REQUEST_REASON: &str = "로컬 API 종목 매수 요청";
+pub(crate) const MUSE_BUY_REQUEST_REASON: &str = "Muse 비트코인 매수 요청";
+
 const MAX_HEADERS: usize = 8192;
 const MAX_BODY: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,9 +65,9 @@ impl LocalApi {
                     requests.spawn(async move {
                         let _ = handle(&mut stream, port, &authorization, |command| async move {
                             let reason = match command {
-                                ControlCommand::MuseBuyBtc => "Muse 비트코인 매수 요청",
+                                ControlCommand::MuseBuyBtc => MUSE_BUY_REQUEST_REASON,
                                 ControlCommand::MuseSellBtc => "Muse 비트코인 매도 요청",
-                                ControlCommand::Buy { .. } => "로컬 API 종목 매수 요청",
+                                ControlCommand::Buy { .. } => BUY_REQUEST_REASON,
                                 _ => "로컬 API 전량 매도 요청",
                             };
                             control::request_with_reason(&schema, &command, Some(reason.into())).await

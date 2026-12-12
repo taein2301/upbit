@@ -1,3 +1,4 @@
+use crate::application::operator::OperatorReply;
 use crate::{
     adapters::telegram::{
         NotificationKind, NotificationMode, QuietHours, Telegram, TelegramUpdate,
@@ -217,6 +218,10 @@ impl Notifications {
         mode: NotificationMode,
         quiet: Option<&QuietHours>,
     ) {
+        if kind == NotificationKind::OrderAccepted {
+            log::info!("{log_text}");
+            return;
+        }
         if mode.includes(kind) {
             match kind {
                 NotificationKind::RuntimeError => log::error!("{log_text}"),
@@ -235,9 +240,14 @@ impl Notifications {
             ));
         }
     }
-    pub fn reply(&self, text: String) {
-        log::info!("텔레그램 답장 생성 · {text}");
-        self.enqueue(Message::Reply(text));
+    pub fn reply(&self, reply: OperatorReply) {
+        match reply {
+            OperatorReply::Message(text) => {
+                log::info!("텔레그램 답장 생성 · {text}");
+                self.enqueue(Message::Reply(text));
+            }
+            OperatorReply::OrderAccepted(text) => log::info!("{text}"),
+        }
     }
     pub async fn drain(self) {
         if let Some((tx, mut task)) = self.worker {

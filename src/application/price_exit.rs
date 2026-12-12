@@ -31,12 +31,16 @@ impl<B: Broker> Runtime<'_, B> {
         &mut self,
         position: &ExitPosition,
         rule: &PriceExit,
+        observed: Option<LastTrade>,
     ) -> Result<Option<(&'static str, SubmitOutcome)>> {
         if !self.policy.sell_enabled || !rule.enabled() {
             return Ok(None);
         }
         let symbol = &position.symbol;
-        let trade = self.last_trade(symbol).await?;
+        let trade = match observed {
+            Some(trade) => trade,
+            None => self.last_trade(symbol).await?,
+        };
         if rule
             .reason(&position.quantity, &position.cost, &trade, Utc::now())
             .is_none()

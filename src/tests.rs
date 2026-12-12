@@ -73,7 +73,7 @@ fn observed(state: &str) -> Value {
         "trades":[{"uuid":"second","market":"KRW-BTC","created_at":"2026-01-02T00:02:00Z","volume":"0.00001","funds":"1000"},
                   {"uuid":"first","market":"KRW-BTC","created_at":"2026-01-02T00:01:00Z","volume":"0.00002","funds":"2000"}]})
 }
-fn adapter(base: String) -> Result<Upbit> {
+pub(super) fn adapter(base: String) -> Result<Upbit> {
     Ok(Upbit {
         base,
         http: Http::new(StdDuration::ZERO)?,

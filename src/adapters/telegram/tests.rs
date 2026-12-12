@@ -137,6 +137,13 @@ async fn quiet_hours_and_modes_filter_alerts_while_replies_reach_the_configured_
     let midnight: DateTime<Utc> = "2025-03-09T15:00:00Z".parse()?;
     let morning: DateTime<Utc> = "2025-03-09T21:00:00Z".parse()?;
     use NotificationKind::*;
+    for mode in [NotificationMode::Simple, NotificationMode::Full] {
+        assert!(
+            !telegram
+                .notify(OrderAccepted, "주문 접수", mode, None, morning)
+                .await?
+        );
+    }
     assert!(
         !telegram
             .notify(

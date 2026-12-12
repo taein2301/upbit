@@ -6,6 +6,7 @@ mod portfolio;
 pub(crate) use portfolio::{PortfolioReply, PortfolioStatus};
 mod ports;
 mod price_exit;
+pub mod realtime;
 pub use execution::Runtime;
 pub use policy::{OrderLimits, OrderPolicy};
 pub use ports::{AmendmentEvidence, Broker, CancelOutcome, Identity, SubmitOutcome};

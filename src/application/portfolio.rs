@@ -1,5 +1,5 @@
 //! Owner-directed, whole-account spot trades. The order journal owns each leg.
-use super::{Broker, Runtime, SubmitOutcome, execution::SaleScope};
+use super::{Broker, Runtime, SubmitOutcome, execution::SaleScope, operator::OperatorReply};
 use crate::domain::{Kind, OrderIntent, Side, recent};
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
@@ -23,6 +23,15 @@ pub(crate) struct PortfolioReply {
     pub(super) message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     order_id: Option<String>,
+}
+
+impl From<PortfolioReply> for OperatorReply {
+    fn from(reply: PortfolioReply) -> Self {
+        match reply.status {
+            PortfolioStatus::Accepted => Self::OrderAccepted(reply.message),
+            _ => Self::Message(reply.message),
+        }
+    }
 }
 
 impl PortfolioReply {
@@ -330,7 +339,7 @@ impl<B: Broker> Runtime<'_, B> {
         ))
     }
 
-    pub(super) async fn advance_liquidation(&mut self) -> Result<Option<String>> {
+    pub(super) async fn advance_liquidation(&mut self) -> Result<Option<OperatorReply>> {
         let pending:Option<(String,String,String,String,Option<BigDecimal>)>=sqlx::query_as(
             "SELECT x.request_id,i.symbol,i.side,o.status,o.filled FROM pending_liquidations x
              JOIN orders o ON (o.account_key,o.broker_order_id)=(x.account_key,x.watched_order)
@@ -351,13 +360,13 @@ impl<B: Broker> Runtime<'_, B> {
         .fetch_one(&mut self.journal.db)
         .await?;
         let message = if already_sent || (side == "SELL" && status == "filled") {
-            "✅ 긴급 매도 : 이미 처리한 주문입니다".into()
+            OperatorReply::Message("✅ 긴급 매도 : 이미 처리한 주문입니다".into())
         } else {
             let held = self.available_inventory().await?;
             if side == "BUY" && filled.is_some_and(|n| n > 0) && !held.contains_key(&symbol) {
                 return Ok(None);
             }
-            self.sell_holding(&id, Some(&symbol), &held).await?.message
+            self.sell_holding(&id, Some(&symbol), &held).await?.into()
         };
         self.clear_liquidation().await?;
         Ok(Some(message))
@@ -371,7 +380,7 @@ impl<B: Broker> Runtime<'_, B> {
         Ok(())
     }
 
-    pub(super) async fn advance_switch(&mut self) -> Result<Option<String>> {
+    pub(super) async fn advance_switch(&mut self) -> Result<Option<OperatorReply>> {
         let row: Option<(String, String, String)> = sqlx::query_as(
             "SELECT request_id,source,target FROM portfolio_switches WHERE account_key=$1",
         )
@@ -395,7 +404,7 @@ impl<B: Broker> Runtime<'_, B> {
                 let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM order_intents WHERE account_key=$1 AND client_order_id=$2)")
                     .bind(&self.journal.account).bind(&buy.client_order_id).fetch_one(&mut self.journal.db).await?;
                 if recorded {
-                    "📋 교체 매수 : 이미 기록한 주문입니다".into()
+                    OperatorReply::Message("📋 교체 매수 : 이미 기록한 주문입니다".into())
                 } else {
                     let held = self.available_inventory().await?;
                     if held.len() == 1 && held.contains_key(&source) {
@@ -411,13 +420,17 @@ impl<B: Broker> Runtime<'_, B> {
                             &target_label,
                             self.buy_cash(buy, None).await?,
                         )
-                        .message
+                        .into()
                     } else {
-                        "⛔ 교체 중단 : 매도 후 다른 보유 종목이 발견됐습니다".into()
+                        OperatorReply::Message(
+                            "⛔ 교체 중단 : 매도 후 다른 보유 종목이 발견됐습니다".into(),
+                        )
                     }
                 }
             }
-            _ => "⛔ 교체 종료 : 전량 매도 체결을 확인하지 못했습니다".into(),
+            _ => {
+                OperatorReply::Message("⛔ 교체 종료 : 전량 매도 체결을 확인하지 못했습니다".into())
+            }
         };
         self.clear_switch().await?;
         Ok(Some(msg))
@@ -635,6 +648,10 @@ pub(super) mod tests {
             } else {
                 assert!(data.get("order_id").is_none());
             }
+            assert_eq!(
+                matches!(OperatorReply::from(reply), OperatorReply::OrderAccepted(_)),
+                success
+            );
         }
         Ok(())
     }
@@ -720,7 +737,10 @@ pub(super) mod tests {
         assert!(rt.advance_switch().await?.is_none());
         v.held.lock().unwrap().clear();
         *v.cash.lock().unwrap() = 129;
-        assert!(rt.advance_switch().await?.unwrap().contains("접수"));
+        assert!(matches!(
+            rt.advance_switch().await?,
+            Some(OperatorReply::OrderAccepted(_))
+        ));
         assert!(rt.advance_switch().await?.is_none());
         {
             let orders = v.sent.lock().unwrap();
@@ -778,7 +798,10 @@ pub(super) mod tests {
         rt.refresh("flatb").await?;
         assert!(rt.advance_liquidation().await?.is_none());
         v.held.lock().unwrap().insert("NEW".into(), 11.into());
-        assert!(rt.advance_liquidation().await?.unwrap().contains("접수"));
+        assert!(matches!(
+            rt.advance_liquidation().await?,
+            Some(OperatorReply::OrderAccepted(_))
+        ));
         assert!(rt.advance_liquidation().await?.is_none());
         {
             let sent = v.sent.lock().unwrap();
@@ -814,42 +837,42 @@ pub(super) mod tests {
             period: rt.holding_period("OLD").await?.unwrap(),
         };
         rt.policy.sell_enabled = false;
-        assert!(rt.price_exit(&position, &rule).await?.is_none());
+        assert!(rt.price_exit(&position, &rule, None).await?.is_none());
         rt.policy.sell_enabled = true;
         venue.trade_prices.lock().unwrap().extend([99, 100]);
-        assert!(rt.price_exit(&position, &rule).await?.is_none());
+        assert!(rt.price_exit(&position, &rule, None).await?.is_none());
         assert!(venue.sent.lock().unwrap().is_empty());
         *venue.next_submit.lock().unwrap() = Some(SubmitOutcome::Rejected("venue rejected".into()));
         assert!(matches!(
-            rt.price_exit(&position, &rule).await?,
+            rt.price_exit(&position, &rule, None).await?,
             Some(("손절", SubmitOutcome::Rejected(_)))
         ));
         let Some(("손절", SubmitOutcome::Accepted(first))) =
-            rt.price_exit(&position, &rule).await?
+            rt.price_exit(&position, &rule, None).await?
         else {
             panic!("expected stop-loss sell")
         };
-        assert!(rt.price_exit(&position, &rule).await?.is_none());
+        assert!(rt.price_exit(&position, &rule, None).await?.is_none());
         *venue.fills.lock().unwrap() = 3;
         *venue.cancelled.lock().unwrap() = true;
         rt.refresh(&first).await?;
         rt.shutdown().await?;
         let mut rt = Runtime::start(&storage, "acct", &venue, OrderPolicy::default()).await?;
         // Broker still shows all eight, though three already filled.
-        assert!(rt.price_exit(&position, &rule).await?.is_none());
+        assert!(rt.price_exit(&position, &rule, None).await?.is_none());
         venue.held.lock().unwrap().insert("OLD".into(), 5.into());
         position.quantity = 5.into();
         position.cost = 500.into();
         venue.trade_prices.lock().unwrap().extend([101, 101]);
         let Some(("익절", SubmitOutcome::Accepted(second))) =
-            rt.price_exit(&position, &rule).await?
+            rt.price_exit(&position, &rule, None).await?
         else {
             panic!("expected remaining five to sell")
         };
         *venue.fills.lock().unwrap() = 5;
         *venue.cancelled.lock().unwrap() = false;
         rt.refresh(&second).await?;
-        assert!(rt.price_exit(&position, &rule).await?.is_none());
+        assert!(rt.price_exit(&position, &rule, None).await?.is_none());
         {
             let sent = venue.sent.lock().unwrap();
             assert_eq!(sent.len(), 3);
@@ -870,12 +893,12 @@ pub(super) mod tests {
         position.period = new_period;
         *venue.next_submit.lock().unwrap() = Some(SubmitOutcome::Unknown);
         assert!(matches!(
-            rt.price_exit(&position, &rule).await?,
+            rt.price_exit(&position, &rule, None).await?,
             Some((_, SubmitOutcome::Unknown))
         ));
         rt.shutdown().await?;
         let mut rt = Runtime::start(&storage, "acct", &venue, OrderPolicy::default()).await?;
-        assert!(rt.price_exit(&position, &rule).await?.is_none());
+        assert!(rt.price_exit(&position, &rule, None).await?.is_none());
         assert_eq!(venue.sent.lock().unwrap().len(), 4);
         rt.shutdown().await
     }

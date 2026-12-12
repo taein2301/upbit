@@ -15,6 +15,19 @@ x 종목명 또는 x 코드 : 해당 보유 종목 긴급 시장가 매도
 업비트 원화 마켓 예시 : ETH, ETH/KRW, KRW-ETH, 이더리움, 이더리얼
 업비트 긴급 매도 예시 : x ETH/KRW";
 
+pub(super) enum OperatorReply {
+    Message(String),
+    OrderAccepted(String),
+}
+
+impl OperatorReply {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Message(text) | Self::OrderAccepted(text) => text,
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum OperatorCommand {
     Help,

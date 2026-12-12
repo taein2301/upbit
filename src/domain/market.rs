@@ -37,6 +37,7 @@ pub enum MarketQuote {
     derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
+#[derive(Clone)]
 pub struct Quote {
     pub symbol: String,
     pub observed_at: DateTime<Utc>,

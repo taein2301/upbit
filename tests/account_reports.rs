@@ -256,11 +256,16 @@ async fn first_failed_valuation_still_reports_confirmed_krw_fills() -> Result<()
     );
     assert!(message.contains("평가액 조회 실패"), "{message}");
     assert!(
-        message.contains("전일 같은 시각의 유효한 평가 기록 없음"),
+        message.contains("전일 같은 시각의 보고 기록 없음"),
         "{message}"
     );
+    // Early deployments stored no currency on a failed first observation.
+    sqlx::query("UPDATE report_checkpoints SET currency=NULL WHERE account_key=$1")
+        .bind(scope)
+        .execute(&mut test.db)
+        .await?;
     let next = at + TimeDelta::days(1);
-    reports::claim(
+    let message = reports::claim(
         &mut test.db,
         scope,
         ID,
@@ -268,7 +273,13 @@ async fn first_failed_valuation_still_reports_confirmed_krw_fills() -> Result<()
         Some(&valuation(next, 0, "KRW")),
         next,
     )
-    .await?;
+    .await?
+    .unwrap();
+    assert!(
+        message.contains("비교 기준 : 전일 평가액 조회 실패"),
+        "{message}"
+    );
+    assert!(message.contains("현재평가액 : 0 원"), "{message}");
     let after = next + TimeDelta::days(1);
     let message = reports::claim(
         &mut test.db,
@@ -283,6 +294,155 @@ async fn first_failed_valuation_still_reports_confirmed_krw_fills() -> Result<()
     assert!(
         message.contains("평가액 증감 : 10,000 원\n증감률 : 계산불가 (기준 평가액 0 원)"),
         "{message}"
+    );
+    test.done().await
+}
+
+#[tokio::test]
+async fn report_failure_preserves_samples_for_restart_and_tomorrows_comparison() -> Result<()> {
+    let mut test = Database::new().await?;
+    let db = &mut test.db;
+    let morning = Utc::now();
+    let next = morning + TimeDelta::days(1);
+    let previous = slot(ReportKind::Daily, morning - TimeDelta::days(1), morning);
+    let today = slot(ReportKind::Daily, morning, next);
+    sqlx::query(
+        "ALTER TABLE report_checkpoints ADD CONSTRAINT interrupt_report CHECK (NOT attempted)",
+    )
+    .execute(&mut *db)
+    .await?;
+    for (round, at, equity) in [(&previous, morning, 6964), (&today, next, 7000)] {
+        let observed = at + TimeDelta::seconds(5);
+        assert!(
+            reports::claim(
+                db,
+                ACCOUNT,
+                ID,
+                round,
+                Some(&valuation(observed, equity, "KRW")),
+                observed
+            )
+            .await
+            .is_err()
+        );
+    }
+    sqlx::query("ALTER TABLE report_checkpoints DROP CONSTRAINT interrupt_report")
+        .execute(&mut *db)
+        .await?;
+    // Earlier candidates must not be selected unless account, currency, time and source match.
+    sqlx::query("INSERT INTO account_report_currency VALUES ('other','KRW')")
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_valuations VALUES
+        ('other',$2,'KRW',1,'broker'),($1,$2,'USD',2,'broker'),
+        ($1,$2 + interval '1 second','KRW',3,''),($1,$2 - interval '1 second','KRW',4,'broker')",
+    )
+    .bind(ACCOUNT)
+    .bind(morning)
+    .execute(&mut *db)
+    .await?;
+    let report = reports::claim(db, ACCOUNT, ID, &today, None, next + TimeDelta::seconds(10))
+        .await?
+        .unwrap();
+    assert!(
+        report.contains("전일평가액 : 6,964 원\n현재평가액 : 7,000 원\n평가액 증감 : 36 원"),
+        "{report}"
+    );
+    assert!(!report.contains("평가 상태"), "{report}");
+    assert!(!reports::pending(db, ACCOUNT, &today).await?);
+    test.done().await
+}
+
+#[tokio::test]
+async fn dashboard_settlements_use_korean_midnight_and_recover_missed_days() -> Result<()> {
+    let mut test = Database::new().await?;
+    let db = &mut test.db;
+    let seoul = chrono_tz::Asia::Seoul;
+    let day = Utc::now().with_timezone(&seoul).date_naive() - TimeDelta::days(4);
+    let start = day
+        .and_time(NaiveTime::MIN)
+        .and_local_timezone(seoul)
+        .unwrap()
+        .to_utc();
+    let end = start + TimeDelta::days(1);
+    let opening = ReportSlot::midnight_settlement(start).unwrap();
+    let closing = ReportSlot::midnight_settlement(end + TimeDelta::seconds(59)).unwrap();
+    assert_eq!(
+        (closing.day, closing.period_start, closing.cutoff),
+        (day, start, end)
+    );
+    assert!(ReportSlot::midnight_settlement(end - TimeDelta::microseconds(1)).is_none());
+    assert!(ReportSlot::midnight_settlement(end + TimeDelta::minutes(1)).is_none());
+    assert!(
+        reports::claim(
+            db,
+            ACCOUNT,
+            ID,
+            &opening,
+            Some(&valuation(start, 1000, "USD")),
+            start
+        )
+        .await?
+        .is_none()
+    );
+
+    // One order fills across midnight. The amount and fee are cumulative.
+    sqlx::query(
+        "INSERT INTO order_fill_changes(account_key,broker_order_id,side,confirmed_at,prior_filled,
+            cumulative_filled,prior_turnover,prior_turnover_currency,turnover,turnover_currency,
+            prior_fees,prior_fee_currency,fees,fee_currency)
+         VALUES ($1,'a','BUY',$2,0,1,NULL,NULL,10,'USD',NULL,NULL,1,'USD'),
+                ($1,'a','BUY',$3,1,2,10,'USD',30,'USD',1,'USD',3,'USD')",
+    )
+    .bind(ACCOUNT)
+    .bind(start)
+    .bind(end)
+    .execute(&mut *db)
+    .await?;
+    let close = valuation(end, 1025, "USD");
+    for _ in 0..2 {
+        assert!(
+            reports::claim(db, ACCOUNT, ID, &closing, Some(&close), end)
+                .await?
+                .is_none()
+        );
+        sqlx::query("SELECT backfill_daily_settlements($1)")
+            .bind(ACCOUNT)
+            .execute(&mut *db)
+            .await?;
+    }
+    let rows = sqlx::query(
+        "SELECT settlement_date, buy_orders, buy_value, fees, closing_equity, equity_change_pct, valuation_issue
+         FROM daily_settlements WHERE account_key=$1 AND settlement_date BETWEEN $2 AND $2::date+2
+         ORDER BY settlement_date"
+    ).bind(ACCOUNT).bind(day).fetch_all(&mut *db).await?;
+    assert_eq!(rows.len(), 3);
+    for (row, (count, gross, fee)) in rows.iter().zip([(1_i64, 10, 1), (1, 20, 2), (0, 0, 0)]) {
+        assert_eq!(row.get::<i64, _>("buy_orders"), count);
+        assert_eq!(
+            row.get::<BigDecimal, _>("buy_value"),
+            BigDecimal::from(gross)
+        );
+        assert_eq!(row.get::<BigDecimal, _>("fees"), BigDecimal::from(fee));
+    }
+    assert_eq!(
+        rows[0].get::<BigDecimal, _>("closing_equity"),
+        BigDecimal::from(1025)
+    );
+    assert_eq!(
+        rows[0].get::<BigDecimal, _>("equity_change_pct"),
+        BigDecimal::from(25) / 10
+    );
+    assert!(
+        rows[1]
+            .get::<Option<BigDecimal>, _>("closing_equity")
+            .is_none()
+    );
+    assert!(
+        rows[1]
+            .get::<Option<String>, _>("valuation_issue")
+            .is_some()
     );
     test.done().await
 }
@@ -555,6 +715,7 @@ impl trading_runtime::application::Broker for ReportingBroker {
     }
     async fn valuation(&self) -> Result<AccountValuation> {
         self.valuations.set(self.valuations.get() + 1);
+        anyhow::ensure!(self.valuations.get() > 1, "temporary read error");
         Ok(valuation(Utc::now(), 100, "USD"))
     }
 }
@@ -590,9 +751,11 @@ async fn scheduler_commits_before_delivery_and_skips_a_claimed_round_after_resta
         assert_eq!(kind, NotificationKind::RuntimeError);
         let (kind, text) = timeout(Duration::from_secs(5), rx.recv()).await?.unwrap();
         assert_eq!(kind, NotificationKind::DailyReport, "{text}");
-        let committed: bool = sqlx::query_scalar("SELECT attempted FROM report_checkpoints")
-            .fetch_one(&mut test.db)
-            .await?;
+        assert!(text.contains("현재평가액 : 100 USD"), "{text}");
+        let committed: bool =
+            sqlx::query_scalar("SELECT attempted FROM report_checkpoints WHERE kind='daily'")
+                .fetch_one(&mut test.db)
+                .await?;
         assert!(committed);
         drop(rx);
         Ok::<_, anyhow::Error>(())
@@ -610,6 +773,6 @@ async fn scheduler_commits_before_delivery_and_skips_a_claimed_round_after_resta
         Ok::<_, anyhow::Error>(())
     };
     tokio::try_join!(restarted, consumer)?;
-    assert_eq!(broker.valuations.get(), 1);
+    assert_eq!(broker.valuations.get(), 2);
     test.done().await
 }

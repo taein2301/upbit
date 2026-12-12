@@ -3,7 +3,7 @@ use crate::{
     adapters::{control::ControlCommand, telegram::NotificationKind as N},
     application::{
         Broker, CancelOutcome, PortfolioReply, PortfolioStatus, Runtime, SubmitOutcome,
-        operator::{HELP_TEXT, OperatorCommand, OperatorRequest},
+        operator::{HELP_TEXT, OperatorCommand, OperatorReply, OperatorRequest},
     },
     config::Config,
 };
@@ -24,7 +24,7 @@ fn local_submission(
     };
     let (kind, notice, reply) = match result {
         SubmitOutcome::Accepted(id) => (
-            N::OrderTracking,
+            N::OrderAccepted,
             format!(
                 "{} 접수 · {}",
                 intent.side.telegram_label(),
@@ -68,7 +68,8 @@ fn local_portfolio_reply(
     n: &Notifications,
 ) -> Result<(String, bool)> {
     let kind = match reply.status {
-        PortfolioStatus::Accepted | PortfolioStatus::Pending => Some(N::OrderTracking),
+        PortfolioStatus::Accepted => Some(N::OrderAccepted),
+        PortfolioStatus::Pending => Some(N::OrderTracking),
         PortfolioStatus::Unknown => Some(N::OrderUnknown),
         PortfolioStatus::Rejected | PortfolioStatus::Blocked => Some(N::OrderRejected),
         PortfolioStatus::Unchanged => None,
@@ -309,8 +310,8 @@ pub(super) async fn telegram_command<B: Broker>(
     m: &mut Monitor,
     cfg: &mut Config,
     n: &Notifications,
-) -> Result<String> {
-    Ok(match &req.command {
+) -> Result<OperatorReply> {
+    let message = match &req.command {
         OperatorCommand::Help => HELP_TEXT.into(),
         OperatorCommand::Notice(text) => format!("⚠️ 명령 안내 : {text}"),
         OperatorCommand::Status => m.status(rt, cfg, CommandOutput::Telegram).await?,
@@ -324,16 +325,21 @@ pub(super) async fn telegram_command<B: Broker>(
         ),
         OperatorCommand::Reload => format!("🔄 설정 갱신 : {}", reload(rt, cfg).await?),
         OperatorCommand::Reconcile => reconcile(rt, m, cfg, n, CommandOutput::Telegram).await?,
-        OperatorCommand::Liquidate => rt.liquidate(&req.client_order_id, None).await?.message,
+        OperatorCommand::Liquidate => {
+            return Ok(rt.liquidate(&req.client_order_id, None).await?.into());
+        }
         OperatorCommand::ManualBuy { symbol, sent_at } => {
-            rt.select_position(&req.client_order_id, symbol, *sent_at, true)
+            return Ok(rt
+                .select_position(&req.client_order_id, symbol, *sent_at, true)
                 .await?
-                .message
+                .into());
         }
         OperatorCommand::EmergencySell(symbol) => {
-            rt.liquidate(&req.client_order_id, Some(symbol))
+            return Ok(rt
+                .liquidate(&req.client_order_id, Some(symbol))
                 .await?
-                .message
+                .into());
         }
-    })
+    };
+    Ok(OperatorReply::Message(message))
 }

@@ -30,6 +30,7 @@ pub enum NotificationKind {
     RuntimeError,
     Startup,
     Shutdown,
+    OrderAccepted,
     OrderTracking,
     PartialFill,
     Filled,
@@ -49,6 +50,7 @@ impl NotificationKind {
             Self::RuntimeError => "서비스 오류",
             Self::Startup => "서비스 기동",
             Self::Shutdown => "서비스 종료",
+            Self::OrderAccepted => "주문 접수",
             Self::OrderTracking => "주문 추적",
             Self::PartialFill => "부분 체결",
             Self::Filled => "전량 체결",
@@ -62,7 +64,7 @@ impl NotificationKind {
 impl NotificationMode {
     pub fn includes(self, kind: NotificationKind) -> bool {
         use NotificationKind::*;
-        self == Self::Full
+        (self == Self::Full && kind != OrderAccepted)
             || matches!(
                 kind,
                 DailyReport

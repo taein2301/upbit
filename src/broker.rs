@@ -2,6 +2,9 @@ use crate::{
     auth::{Credentials, jwt},
     orders::{asset, price_step, updates},
 };
+#[path = "websocket.rs"]
+mod websocket;
+
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Duration, Utc};
@@ -429,6 +432,10 @@ impl Upbit {
     }
 }
 impl Broker for Upbit {
+    async fn stream(&self, feed: &trading_runtime::application::realtime::Realtime) -> Result<()> {
+        websocket::run(self, feed).await
+    }
+
     fn symbol_name(&self, symbol: &str) -> Option<String> {
         self.names.display_name(&krw_lookup_key(symbol).ok()?)
     }

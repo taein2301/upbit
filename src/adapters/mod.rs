@@ -7,3 +7,4 @@ pub mod control;
 pub mod live;
 pub(crate) mod local_api;
 pub mod telegram;
+pub mod websocket;

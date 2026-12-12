@@ -25,6 +25,7 @@ struct Feed {
 }
 #[derive(Default)]
 pub(super) struct Monitor {
+    pub(super) realtime: std::sync::Arc<crate::application::realtime::Realtime>,
     last_reconciliation: Option<Instant>,
     exit_position: Option<ExitPosition>,
     exit_error: Option<String>,
@@ -137,6 +138,8 @@ impl Monitor {
                 blocked.push(symbol.clone());
             }
         }
+        self.realtime
+            .set_symbols(self.feeds.keys().cloned().collect());
         self.last_reconciliation = Some(Instant::now());
         Ok((symbols.len(), blocked))
     }
@@ -148,7 +151,10 @@ impl Monitor {
         notices: &Notifications,
     ) {
         for (symbol, state) in &mut self.feeds {
-            let quote = timeout(Duration::from_secs(5), rt.broker.market_quote(symbol)).await;
+            let quote = match self.realtime.last_quote(symbol) {
+                Some(quote) => Ok(Ok(MarketQuote::Open(Some(quote)))),
+                None => timeout(Duration::from_secs(5), rt.broker.market_quote(symbol)).await,
+            };
             let now = Utc::now();
             let delayed = match quote {
                 Ok(Ok(MarketQuote::Closed)) => {
@@ -281,50 +287,10 @@ impl Monitor {
         replaying: bool,
     ) -> Result<()> {
         if !replaying {
-            let open: BTreeSet<_> = rt.journal.open_orders().await?.into_iter().collect();
-            self.retry_after.retain(|id, _| open.contains(id));
-            for id in open {
-                if self
-                    .retry_after
-                    .get(&id)
-                    .is_some_and(|next| *next > Instant::now())
-                {
-                    continue;
-                }
-                let before = Self::progress(rt, &id).await?;
-                if let Err(err) = rt.refresh(&id).await {
-                    rt.broker.check()?;
-                    let next = Instant::now() + Duration::from_secs(5);
-                    if self.retry_after.insert(id.clone(), next).is_none() {
-                        notices.notify(
-                            config,
-                            N::RuntimeError,
-                            &format!("⏳ 주문 추적 지연 : {id} · 사유 : {err}"),
-                        );
-                    }
-                    continue;
-                }
-                self.retry_after.remove(&id);
-                let after = Self::progress(rt, &id).await?;
-                let new_fill = after.1.as_ref().is_some_and(|qty| {
-                    *qty > 0 && before.1.as_ref().is_none_or(|prior| qty > prior)
-                });
-                if after != before
-                    && !new_fill
-                    && !matches!(after.0.as_str(), "partially_filled" | "filled")
-                {
-                    log::info!(
-                        "📋 주문 추적 : {id} · 주문 상태 : {} · 누적 체결 : {}",
-                        order_status(&after.0),
-                        after
-                            .1
-                            .map(|q| q.to_string())
-                            .unwrap_or_else(|| "확인불가".into())
-                    );
-                }
-            }
+            self.refresh_orders(rt, config, notices).await?;
+        } else {
+            super::fill_notifications::publish(rt, config, notices).await?;
         }
-        super::fill_notifications::publish(rt, config, notices).await?;
         if self
             .last_reconciliation
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
@@ -335,11 +301,89 @@ impl Monitor {
             self.reconcile(rt, config, Some(notices)).await?;
         }
         self.quotes(rt, config, notices).await;
-        if !replaying && let Some(position) = &self.exit_position {
-            match rt.price_exit(position, &config.strategy).await {
+        if !replaying {
+            self.check_exit(rt, config, notices).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn refresh_orders<B: Broker>(
+        &mut self,
+        rt: &mut Runtime<'_, B>,
+        config: &Config,
+        notices: &Notifications,
+    ) -> Result<()> {
+        let open: BTreeSet<_> = rt.journal.open_orders().await?.into_iter().collect();
+        self.retry_after.retain(|id, _| open.contains(id));
+        for id in open {
+            if self
+                .retry_after
+                .get(&id)
+                .is_some_and(|next| *next > Instant::now())
+            {
+                continue;
+            }
+            let before = Self::progress(rt, &id).await?;
+            if let Err(err) = rt.refresh(&id).await {
+                rt.broker.check()?;
+                let next = Instant::now() + Duration::from_secs(5);
+                if self.retry_after.insert(id.clone(), next).is_none() {
+                    notices.notify(
+                        config,
+                        N::RuntimeError,
+                        &format!("⏳ 주문 추적 지연 : {id} · 사유 : {err}"),
+                    );
+                }
+                continue;
+            }
+            self.retry_after.remove(&id);
+            let after = Self::progress(rt, &id).await?;
+            let new_fill = after
+                .1
+                .as_ref()
+                .is_some_and(|qty| *qty > 0 && before.1.as_ref().is_none_or(|prior| qty > prior));
+            if after != before
+                && !new_fill
+                && !matches!(after.0.as_str(), "partially_filled" | "filled")
+            {
+                log::info!(
+                    "📋 주문 추적 : {id} · 주문 상태 : {} · 누적 체결 : {}",
+                    order_status(&after.0),
+                    after
+                        .1
+                        .map(|q| q.to_string())
+                        .unwrap_or_else(|| "확인불가".into())
+                );
+            }
+        }
+        super::fill_notifications::publish(rt, config, notices).await
+    }
+
+    pub(super) fn exit_triggered(&self, config: &Config) -> bool {
+        self.exit_position.as_ref().is_some_and(|position| {
+            self.realtime
+                .last_trade(&position.symbol)
+                .is_some_and(|trade| {
+                    config
+                        .strategy
+                        .reason(&position.quantity, &position.cost, &trade, Utc::now())
+                        .is_some()
+                })
+        })
+    }
+
+    pub(super) async fn check_exit<B: Broker>(
+        &mut self,
+        rt: &mut Runtime<'_, B>,
+        config: &Config,
+        notices: &Notifications,
+    ) -> Result<()> {
+        if let Some(position) = &self.exit_position {
+            let observed = self.realtime.last_trade(&position.symbol);
+            match rt.price_exit(position, &config.strategy, observed).await {
                 Ok(Some((reason, result))) => {
                     let kind = match result {
-                        SubmitOutcome::Accepted(_) => N::OrderTracking,
+                        SubmitOutcome::Accepted(_) => N::OrderAccepted,
                         SubmitOutcome::Unknown => N::OrderUnknown,
                         SubmitOutcome::Rejected(_) | SubmitOutcome::Blocked(_) => N::OrderRejected,
                     };
@@ -397,6 +441,17 @@ strategy: {{stop_loss_pct: 2, take_profit_pct: null}}");
         let notices = Notifications::start(None);
         monitor.tick(&mut rt, &config, &notices, false).await?;
         assert!(venue.submissions().is_empty()); // Last trade is 99, inside the 2% threshold.
+        monitor.realtime.trade(
+            "OLD",
+            crate::domain::LastTrade {
+                price: 97.into(),
+                traded_at: Utc::now(),
+            },
+        );
+        assert!(monitor.exit_triggered(&config));
+        // The venue recovered to 99 before submission. Its REST recheck wins.
+        monitor.check_exit(&mut rt, &config, &notices).await?;
+        assert!(venue.submissions().is_empty());
         std::fs::write(&path, yaml.replace("stop_loss_pct: 2", "stop_loss_pct: 1"))?;
         config.reload(false)?;
         monitor.tick(&mut rt, &config, &notices, false).await?;

@@ -35,7 +35,14 @@ impl ApiOperation {
 
 impl std::fmt::Display for ApiOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}={} ({})", self.venue_method, self.id, self.name)
+        let method = if f.alternate() {
+            self.venue_method
+                .rsplit_once(' ')
+                .map_or(self.venue_method, |(_, method)| method)
+        } else {
+            self.venue_method
+        };
+        write!(f, "{method}={} ({})", self.id, self.name)
     }
 }
 
@@ -88,7 +95,7 @@ impl Http {
             anyhow::anyhow!(detail)
         })?;
         log::debug!(
-            "거래소 응답 수신 · {operation} · HTTP {} · 소요={}ms",
+            "{operation:#} · HTTP {} · 소요={}ms",
             response.status().as_u16(),
             started.elapsed().as_millis()
         );

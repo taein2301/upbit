@@ -1,7 +1,10 @@
-use super::{ReportKind, ReportSchedule, ReportSlot, claim, pending};
+use super::{
+    AccountValuation, ReportKind, ReportSchedule, ReportSlot, ValuationRead, claim_observation,
+    pending, stored_valuation,
+};
 use crate::{
     adapters::telegram::{NotificationKind, NotificationMode},
-    application::Broker,
+    application::{Broker, FatalBrokerError},
     config::Storage,
 };
 use anyhow::Result;
@@ -10,7 +13,7 @@ use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at},
 };
 
 type Notice = (NotificationKind, String);
@@ -20,6 +23,44 @@ struct Scheduler<'a, B> {
     canonical: &'a str,
     broker: &'a B,
     pool: sqlx::PgPool,
+}
+
+async fn read_valuation<F>(mut read: impl FnMut() -> F, deadline: Instant) -> ValuationRead
+where
+    F: Future<Output = Result<AccountValuation>>,
+{
+    let mut reason = "평가액 조회 시간 부족";
+    for attempt in 1..=3 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match timeout_at(deadline.min(now + Duration::from_secs(5)), read()).await {
+            Ok(Ok(value)) => return ValuationRead::Fresh(value),
+            Ok(Err(error)) => {
+                log::warn!("보고서 평가액 조회 {attempt}회 실패 · {error:#}");
+                match error.downcast_ref::<FatalBrokerError>() {
+                    Some(FatalBrokerError::Authentication) => {
+                        return ValuationRead::Invalid("거래소 인증 실패");
+                    }
+                    Some(FatalBrokerError::AccountMismatch) => {
+                        return ValuationRead::Invalid("거래소 계좌 불일치");
+                    }
+                    None => reason = "평가액 조회 실패",
+                }
+            }
+            Err(_) => {
+                reason = "평가액 조회 시간 초과";
+                log::warn!("보고서 평가액 조회 {attempt}회 시간 초과");
+            }
+        }
+        let pause = Duration::from_secs(1);
+        if attempt == 3 || Instant::now() + pause >= deadline {
+            break;
+        }
+        sleep(pause).await;
+    }
+    ValuationRead::Unavailable(reason)
 }
 
 impl<B: Broker> Scheduler<'_, B> {
@@ -32,31 +73,19 @@ impl<B: Broker> Scheduler<'_, B> {
         // when the process starts in the final seconds of a reporting window.
         let left = slot.cutoff + TimeDelta::seconds(60) - Utc::now();
         let budget = (left - TimeDelta::seconds(1)).to_std().unwrap_or_default();
-        let valuation = if budget.is_zero() {
-            None
+        let deadline = Instant::now() + budget;
+        let read = if stored_valuation(&mut db, self.scope, slot.cutoff, Utc::now())
+            .await?
+            .is_some()
+        {
+            ValuationRead::Stored
         } else {
-            match timeout(budget.min(Duration::from_secs(5)), self.broker.valuation()).await {
-                Ok(Ok(value)) => Some(value),
-                Ok(Err(error)) => {
-                    log::warn!("보고서 평가액 조회 실패 · {error:#}");
-                    None
-                }
-                Err(_) => {
-                    log::warn!("보고서 평가액 조회 시간 초과");
-                    None
-                }
-            }
+            read_valuation(|| self.broker.valuation(), deadline).await
         };
-        let text = claim(
-            &mut db,
-            self.scope,
-            self.canonical,
-            slot,
-            valuation.as_ref(),
-            Utc::now(),
-        )
-        .await?;
+        let text =
+            claim_observation(&mut db, self.scope, self.canonical, slot, read, Utc::now()).await?;
         let kind = match slot.kind {
+            ReportKind::MidnightSettlement => return Ok(None),
             ReportKind::Daily => NotificationKind::DailyReport,
             ReportKind::Evening => NotificationKind::EveningReport,
             ReportKind::SessionStart(_) | ReportKind::SessionEnd(_) => {
@@ -96,10 +125,34 @@ pub async fn run_scheduler<B: Broker>(
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut calendar_failed = false;
+    let mut backfilled_through = None;
+    let mut backfill_retry = tokio::time::Instant::now();
     loop {
         tokio::select! {
             _ = results.closed() => return Ok(()),
             _ = timer.tick() => (),
+        }
+        if let Some(slot) = ReportSlot::midnight_settlement(Utc::now())
+            && let Err(error) = scheduler.checkpoint(&slot).await
+        {
+            log::warn!("자정 일일 결산 저장 실패 · {error:#}");
+        }
+        // The midnight observation can still arrive during the first minute.
+        let closed = (Utc::now() - TimeDelta::minutes(1))
+            .with_timezone(&chrono_tz::Asia::Seoul)
+            .date_naive();
+        if backfilled_through != Some(closed) && tokio::time::Instant::now() >= backfill_retry {
+            match sqlx::query("SELECT backfill_daily_settlements($1)")
+                .bind(scope)
+                .execute(&scheduler.pool)
+                .await
+            {
+                Ok(_) => backfilled_through = Some(closed),
+                Err(error) => {
+                    log::warn!("누락된 일일 결산 복구 실패 · {error}");
+                    backfill_retry = tokio::time::Instant::now() + Duration::from_secs(30);
+                }
+            }
         }
         let full = *mode.borrow() == NotificationMode::Full;
         let slots = match schedule.due(Utc::now(), full, broker.report_calendar()) {
@@ -140,5 +193,56 @@ pub async fn run_scheduler<B: Broker>(
                 ),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn retries_transient_reads_and_stops_on_authentication_failure_or_deadline() {
+        let mut attempts = 0;
+        let read = read_valuation(
+            || {
+                attempts += 1;
+                ready(if attempts == 1 {
+                    Err(anyhow::anyhow!("temporary error"))
+                } else {
+                    Ok(AccountValuation {
+                        canonical_account: "acct".into(),
+                        observed_at: Utc::now(),
+                        currency: "KRW".into(),
+                        equity: 6964.into(),
+                        source: "broker".into(),
+                    })
+                })
+            },
+            Instant::now() + Duration::from_secs(4),
+        )
+        .await;
+        assert!(matches!(read, ValuationRead::Fresh(v) if v.equity == 6964));
+        assert_eq!(attempts, 2);
+        let mut failures = 0;
+        let read = read_valuation(
+            || {
+                failures += 1;
+                ready(Err(FatalBrokerError::Authentication.into()))
+            },
+            Instant::now() + Duration::from_secs(4),
+        )
+        .await;
+        assert!(matches!(read, ValuationRead::Invalid("거래소 인증 실패")));
+        assert_eq!(failures, 1);
+        let expired = read_valuation(
+            || -> std::future::Ready<Result<AccountValuation>> { panic!("expired slot") },
+            Instant::now(),
+        )
+        .await;
+        assert!(matches!(
+            expired,
+            ValuationRead::Unavailable("평가액 조회 시간 부족")
+        ));
     }
 }
